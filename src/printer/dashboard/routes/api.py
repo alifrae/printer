@@ -1,6 +1,7 @@
 """JSON API routes for programmatic/CLI access to strategy control and status."""
 
 import asyncio
+import hashlib
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Annotated, Any
@@ -54,9 +55,15 @@ from printer.support.model_config import (
     resolved_agent_effort,
     resolved_agent_model,
 )
-from printer.support.types import AgentRole, MarketType
+from printer.support.types import AgentHarnessType, AgentRole, MarketType
 from printer.support.utils import ZERO, dec_str, generate_id, share_price
-from printer.tracking.models import AdjustmentKind, AdjustmentSource, Session, SessionStatus
+from printer.tracking.models import (
+    AdjustmentKind,
+    AdjustmentSource,
+    Session,
+    SessionStatus,
+    StopReason,
+)
 from printer.tracking.store import TrackingStore
 from printer.trading.models import Position
 
@@ -115,6 +122,9 @@ class ToolCallRequest(_Body):
 
 class TestSessionRequest(_Body):
     strategy: str | None = None
+    session_id: str | None = None
+    read_only: bool = True
+    ensure_session: bool = False
 
 
 # ── Read endpoints ───────────────────────────────────────────────────────────
@@ -614,21 +624,43 @@ async def _test_run_context(
 
 
 def _strategy_test_context(
-    settings: Settings, strategy_name: str, read_only: bool | None, role: AgentRole
+    settings: Settings,
+    strategy_name: str,
+    read_only: bool | None,
+    role: AgentRole,
+    *,
+    session_id: str = "",
+    external_client: bool = False,
 ) -> AgentRunContext:
     """The tool-testing context of strategy *strategy_name*: read-only as *read_only*
-    says, or with None as its agent runs (a test strategy's is)."""
+    says, or with None as its agent runs (a test strategy's is).
+
+    When *external_client* is true, runs under ``SCRIPTED`` with ``run_agent``
+    disabled so notices stay off tool results and no LLM harness is invoked."""
     strategy = load_strategy(strategy_name, settings.trading_mode)
+    fields = strategy_run_fields(strategy)
+    if external_client:
+        harness = AgentHarnessType.SCRIPTED
+        model = "external-mcp"
+        effort = ""
+        fields = {
+            **fields,
+            "additional_disabled_tools": (*fields["additional_disabled_tools"], "run_agent"),
+        }
+    else:
+        harness = strategy.harness
+        model = resolved_agent_model(strategy.model, strategy.harness, settings.models)
+        effort = resolved_agent_effort(strategy.effort, strategy.harness, settings.models)
     return AgentRunContext(
-        **strategy_run_fields(strategy),
+        **fields,
         cycle_id=None,
-        session_id="",
+        session_id=session_id,
         read_only=strategy.test if read_only is None else read_only,
         risk_overrides=strategy.risk or RiskLimits(),
         unrestricted=False,
-        harness=strategy.harness,
-        model=resolved_agent_model(strategy.model, strategy.harness, settings.models),
-        effort=resolved_agent_effort(strategy.effort, strategy.harness, settings.models),
+        harness=harness,
+        model=model,
+        effort=effort,
         role=role,
     )
 
@@ -699,34 +731,111 @@ async def call_tool(
             raise HTTPException(422, detail=str(exc)) from exc
 
 
+def _external_session_id(strategy_name: str) -> str:
+    """Stable synthetic session ID for an external MCP client bound to *strategy_name*."""
+    return f"ext-{hashlib.sha256(strategy_name.encode()).hexdigest()[:12]}"
+
+
 @router.post("/test-session")
 async def create_test_session(
     request: Request,
     mcp_host: Annotated[McpHost, Depends(get_mcp_host)],
     settings: Annotated[Settings, Depends(get_settings)],
     manager: Annotated[StrategyManager, Depends(get_manager)],
+    store: Annotated[TrackingStore, Depends(get_store)],
     body: TestSessionRequest | None = None,
 ) -> dict[str, Any]:
-    """Create a long-lived test session for external MCP clients (e.g. MCP Inspector)."""
-    strategy = body.strategy if body else None
+    """Create a long-lived test session for external MCP clients (e.g. MCP Inspector).
+
+    Writable or persistent sessions (``read_only=False`` or ``ensure_session=True``)
+    are restricted to paper mode so external test clients cannot place live orders.
+    """
+    req = body or TestSessionRequest()
+    if (not req.read_only or req.ensure_session) and not settings.is_paper:
+        raise HTTPException(
+            403,
+            detail="Writable or persistent external MCP sessions are only permitted in paper mode.",
+        )
+    if req.ensure_session and not req.strategy:
+        raise HTTPException(400, detail="ensure_session requires strategy.")
+    if req.session_id and req.ensure_session:
+        raise HTTPException(400, detail="Pass either session_id or ensure_session, not both.")
+
+    strategy_name = req.strategy
+    resolved_session_id = ""
+    external_client = req.ensure_session or req.session_id is not None
+
+    if req.session_id is not None:
+        existing = await store.get_session(req.session_id)
+        if existing is None:
+            raise HTTPException(404, detail=f"Session {req.session_id!r} not found.")
+        if strategy_name is not None and existing.strategy_name != strategy_name:
+            raise HTTPException(
+                400,
+                detail=(
+                    f"Session {req.session_id!r} belongs to strategy "
+                    f"{existing.strategy_name!r}, not {strategy_name!r}."
+                ),
+            )
+        strategy_name = existing.strategy_name
+        resolved_session_id = existing.id
+    elif req.ensure_session and strategy_name is not None:
+        try:
+            strategy_obj = await asyncio.to_thread(
+                load_strategy, strategy_name, settings.trading_mode
+            )
+        except StrategyNotFoundError as exc:
+            raise HTTPException(404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
+        resolved_session_id = _external_session_id(strategy_obj.name)
+        existing = await store.get_session(resolved_session_id)
+        if existing is None:
+            await store.create_session(
+                resolved_session_id,
+                strategy_obj.name,
+                AgentHarnessType.SCRIPTED.value,
+                "external-mcp",
+                market=strategy_obj.market_types,
+            )
+            # Keep the session STOPPED so boot sweep and auto-resume never start an LLM loop.
+            await store.complete_session(
+                resolved_session_id, SessionStatus.STOPPED, reason=StopReason.GRACEFUL
+            )
+        strategy_name = strategy_obj.name
+
     try:
-        run_context = await _test_run_context(settings, manager, strategy)
+        if strategy_name is not None:
+            run_context = await asyncio.to_thread(
+                _strategy_test_context,
+                settings,
+                strategy_name,
+                req.read_only,
+                AgentRole.AGENT,
+                session_id=resolved_session_id,
+                external_client=external_client,
+            )
+        else:
+            run_context = await _test_run_context(settings, manager, None, read_only=req.read_only)
     except StrategyNotFoundError as exc:
         raise HTTPException(404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
 
-    # Clean up previous test token
+    # Register the new token before dropping the old one so a failure keeps the prior session.
     state = dashboard_state(request.app)
-    if state.test_token is not None:
-        mcp_host.registry.deregister(state.test_token)
-
     token = mcp_host.registry.register(run_context, settings)
+    previous = state.test_token
     state.test_token = token
+    if previous is not None:
+        mcp_host.registry.deregister(previous)
     return {
         "mcp_url": state.mcp_url,
         "token": token,
-        "strategy": strategy or "_test",
+        "strategy": strategy_name or "_test",
+        "session_id": resolved_session_id,
+        "read_only": req.read_only,
+        "trading_mode": settings.trading_mode.value,
     }
 
 

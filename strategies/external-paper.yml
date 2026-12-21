@@ -1,0 +1,17 @@
+# Risk envelope for external MCP clients (for example the VPS MCP gateway) that trade
+# through a persistent, harness-free session. The noop harness makes accidental starts
+# inert; limits apply to every order the external client places. Paper trading only:
+# the test-session endpoint refuses writable external sessions outside paper mode.
+name: external-paper
+description: Paper-only envelope for external MCP clients; runs no agent
+markets: [stocks]
+harness: noop
+test: true
+capital_allocation: 1000
+risk:
+  max_order_value: 250
+  max_position_value: 500
+  max_exposure: 1000
+  max_positions: 5
+strategy: |
+  Not an agent. External MCP clients place their own orders inside these limits.

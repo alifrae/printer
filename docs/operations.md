@@ -316,6 +316,8 @@ uv run printer ctl test-session --inspect
 uv run printer ctl test-session
 ```
 
+In paper mode, `POST /api/ctl/test-session` also accepts `read_only`, `ensure_session`, and `session_id` (requires `strategy` with `ensure_session`) so an authenticated local MCP gateway can obtain a token bound to a persistent `STOPPED` strategy session (`ext-<hash>`) with full risk checks and virtual-book isolation, without invoking any LLM harness or requiring a model API key. Use the `external-paper` strategy for it: its `risk` block caps every order the external client places. Writable or persistent sessions are refused with `403` outside paper mode. Replacing or deleting the test token invalidates the prior bearer immediately; external clients renew by calling `POST /api/ctl/test-session` again.
+
 ## Removing Printer
 
 If anything trades live, [stop every session and liquidate first](../README.md#stopping-in-a-hurry). Otherwise, positions and resting orders stay at the broker.

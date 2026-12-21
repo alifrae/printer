@@ -38,8 +38,9 @@ from printer.dashboard.web import create_app
 from printer.harnesses.claude_agent_sdk import ClaudeCodeLogin
 from printer.harnesses.custom.openai_auth import AuthStatus
 from printer.mcp.run_context import AgentRunContext
-from printer.support.types import AgentHarnessType, AgentRole, MarketType
+from printer.support.types import AgentHarnessType, AgentRole, MarketType, TradingMode
 from printer.support.utils import generate_id
+from printer.tracking.models import SessionStatus
 from printer.tracking.store import TrackingStore
 from tests.agent_fakes import FakeOpenAIAuth
 from tests.helpers import (
@@ -78,6 +79,7 @@ def make_app(
         *,
         manager: StrategyManager | MagicMock | None = None,
         with_auth: bool = True,
+        settings_fields: dict[str, object] | None = None,
     ) -> FastAPI:
         mgr = manager or MagicMock(
             spec=StrategyManager,
@@ -85,7 +87,9 @@ def make_app(
             openai_auth=FakeOpenAIAuth(),
             claude_code=ClaudeCodeLogin(),
         )
-        settings = Settings(printer_password=_TEST_HASH if with_auth else "")
+        settings = Settings(
+            printer_password=_TEST_HASH if with_auth else "", **(settings_fields or {})
+        )
         app = create_app(manager=mgr, settings=settings)
         dashboard_state(app).templates = _jinja_templates
         app.dependency_overrides[get_store] = lambda: tracking_store
@@ -1758,6 +1762,91 @@ class TestTestSession:
             resp = await client.post("/api/ctl/test-session", json={"strategy": "nonexistent-xyz"})
 
         assert resp.status_code == 404
+
+    async def test_ensure_paper_session_is_idempotent_stopped_and_scoped(
+        self, make_app: Callable[..., FastAPI], tracking_store: TrackingStore
+    ) -> None:
+        host = tool_mcp_host()
+        app = make_app(with_auth=False)
+        app.dependency_overrides[get_mcp_host] = lambda: host
+
+        async with _anon_client(app) as client:
+            first = await client.post(
+                "/api/ctl/test-session",
+                json={
+                    "strategy": "external-paper",
+                    "read_only": False,
+                    "ensure_session": True,
+                },
+            )
+            second = await client.post(
+                "/api/ctl/test-session",
+                json={
+                    "strategy": "external-paper",
+                    "read_only": False,
+                    "ensure_session": True,
+                },
+            )
+
+        assert first.status_code == 200
+        assert second.status_code == 200
+        d1, d2 = first.json(), second.json()
+        assert d1["session_id"].startswith("ext-")
+        assert d1["session_id"] == d2["session_id"]
+        assert d1["token"] != d2["token"]
+        assert d2["read_only"] is False
+        assert d2["trading_mode"] == "paper"
+        session = await tracking_store.get_session(d1["session_id"])
+        assert session is not None
+        assert session.status == SessionStatus.STOPPED
+        assert session.strategy_name == "external-paper"
+        ctx = host.registry.lookup(d2["token"])
+        assert ctx is not None
+        assert ctx.session_id == d1["session_id"]
+        assert ctx.read_only is False
+        assert ctx.unrestricted is False
+        assert "run_agent" in ctx.additional_disabled_tools
+        assert host.registry.lookup(d1["token"]) is None
+
+    async def test_writable_or_persistent_session_refused_in_live_mode(
+        self, make_app: Callable[..., FastAPI], tracking_store: TrackingStore
+    ) -> None:
+        host = tool_mcp_host()
+        app = make_app(with_auth=False, settings_fields={"trading_mode": TradingMode.LIVE})
+        app.dependency_overrides[get_mcp_host] = lambda: host
+
+        async with _anon_client(app) as client:
+            writable = await client.post(
+                "/api/ctl/test-session",
+                json={"strategy": "external-paper", "read_only": False},
+            )
+            persistent = await client.post(
+                "/api/ctl/test-session",
+                json={"strategy": "external-paper", "ensure_session": True},
+            )
+
+        assert writable.status_code == 403
+        assert persistent.status_code == 403
+        assert len(host.registry) == 0
+
+    async def test_test_session_validation_errors(
+        self, make_app: Callable[..., FastAPI], tracking_store: TrackingStore
+    ) -> None:
+        host = tool_mcp_host()
+        app = make_app(with_auth=False)
+        app.dependency_overrides[get_mcp_host] = lambda: host
+
+        async with _anon_client(app) as client:
+            no_strategy = await client.post("/api/ctl/test-session", json={"ensure_session": True})
+            both = await client.post(
+                "/api/ctl/test-session",
+                json={"strategy": "external-paper", "session_id": "s1", "ensure_session": True},
+            )
+            missing = await client.post("/api/ctl/test-session", json={"session_id": "missing-id"})
+
+        assert no_strategy.status_code == 400
+        assert both.status_code == 400
+        assert missing.status_code == 404
 
 
 # ── Position adjustment ─────────────────────────────────────────────────────
