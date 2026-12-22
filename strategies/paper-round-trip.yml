@@ -1,0 +1,25 @@
+# One scripted paper round trip that checks a deployment. No model runs.
+# capital_allocation is EUR 2,000 in dollars at the ECB reference rate of
+# 2026-12-21 (1 EUR = 1.0707 USD); config.eur_usd is that rate, used to report in EUR.
+name: paper-round-trip
+description: Scripted paper qualification; cancels a limit order, then one SPY round trip
+markets: [stocks]
+harness: scripted
+script_class: printer.scripted.round_trip:RoundTrip
+capital_allocation: 2141.40
+overrides:
+  live:
+    # Never intended for live: no order fits this limit.
+    risk:
+      max_order_value: 1
+risk:
+  allowed_symbols: [SPY]
+  max_order_value: 500
+  max_position_value: 500
+  max_exposure: 500
+  max_positions: 1
+config:
+  symbol: SPY
+  notional: 200
+  eur_usd: 1.0707
+  hold_minutes: 15
