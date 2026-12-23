@@ -11,7 +11,7 @@ EUR 2,000 (fixed at 1 EUR = 1.0707 USD) across every session, long only.
 | `compose.paper.yml` | Overlay on `docker-compose.yml`: image, port, env file and policy settings |
 | `paper-only-entrypoint.py` | Refuses to start outside paper mode, with any model API key, or without the capital cap |
 | `printer-ci.groovy` | The Jenkins job: all checks, the image build and the confinement smoke test |
-| `deploy.sh` | Loads the CI-built image, backs up the database and recreates the container |
+| `deploy.sh` | Backs up the database and recreates the container on a built image |
 | `printerctl` | `printer ctl` against this instance, no password prompt |
 
 ## Env file
@@ -24,9 +24,10 @@ policy settings out of it. The ChatGPT sign-in lives in the data volume
 
 ## Release
 
-1. Push the commit and run `printer-ci` with `COMMIT_SHA` set to it.
-2. `sudo deploy/paper/deploy.sh <sha> <CI docker socket>`
-3. `install -m 0755 deploy/paper/printerctl ~/.local/bin/printerctl`, then `printerctl status`.
+1. Test the commit: the test files it touches, or `printer-ci` for every check.
+2. `git archive <sha> | docker build --build-arg BUILD_SHA=<sha> -t printer-paper:<sha7> -`
+3. `sudo deploy/paper/deploy.sh <sha>`
+4. `install -m 0755 deploy/paper/printerctl ~/.local/bin/printerctl`, then `printerctl status`.
 
 ## Sessions
 

@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# Deploy the image CI built for one commit to the paper instance. Run as root:
-#   deploy.sh <full commit SHA> <CI docker socket>
-# Backs up the database, loads the image from CI's daemon (no build here), installs
-# the compose files of that commit and recreates the container. The data volume and
+# Deploy the image built for one commit to the paper instance. Run as root:
+#   deploy.sh <full commit SHA>
+# Backs up the database, installs the compose files of that commit and recreates the
+# container. The data volume and
 # the env file are left as they are.
 set -euo pipefail
 
 sha=${1:?full commit SHA}
-ci_socket=${2:?CI docker socket path}
 [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "not a full commit SHA: $sha" >&2; exit 1; }
-[[ -S $ci_socket ]] || { echo "no docker socket at $ci_socket" >&2; exit 1; }
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 dest=${PRINTER_DEPLOY_DIR:-/opt/printer-paper}
@@ -19,7 +17,6 @@ git=(git -c safe.directory="$repo" -C "$repo")
 
 "${git[@]}" cat-file -e "$sha^{commit}"
 
-docker -H "unix://$ci_socket" save "$image" | docker load
 built=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$image" |
   sed -n 's/^BUILD_SHA=//p')
 [[ $built == "$sha" ]] || { echo "$image was built from $built, not $sha" >&2; exit 1; }
@@ -45,5 +42,4 @@ printf 'PRINTER_TAG=%s\n' "$tag" >"$dest/deploy.env"
 
 docker compose --project-directory "$dest" -p printer-paper --env-file "$dest/deploy.env" \
   -f "$dest/docker-compose.yml" -f "$dest/compose.paper.yml" up -d --no-build
-docker -H "unix://$ci_socket" image rm "$image" >/dev/null
 echo "deployed $image (was ${previous:-nothing}); roll back with PRINTER_TAG=${previous#*:}"

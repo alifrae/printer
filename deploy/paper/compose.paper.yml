@@ -1,5 +1,5 @@
 # Overlay on docker-compose.yml for a paper-only instance on a private network.
-# The image is built by CI and loaded on the host; compose never builds it here.
+# The image is built beforehand, from one commit; compose never builds it.
 # Values in the mounted env file override `environment`, so keep secrets and
 # TRADING_MODE there and policy here.
 services:
