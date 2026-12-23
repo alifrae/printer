@@ -5,6 +5,8 @@ Paper trading only, subscription sign-ins only, long only, at most EUR 2,000 (fi
 `/var/lib/printer-paper-config/.env` (mode 600), whose values override `compose.paper.yml`.
 
 - **New strategy:** add a file under `strategies/`, commit it, `printerctl start <name>`.
+- **Edited strategy:** Printer keeps the file it first loaded, so run
+  `docker restart printer-paper`. Sessions resume with their positions and wake times.
 - **New code:** test it, then
   `git archive <sha> | docker build --build-arg BUILD_SHA=<sha> -t printer-paper:<tag> -`
   and `deploy/paper/deploy.sh <tag>`. An older tag rolls back.
