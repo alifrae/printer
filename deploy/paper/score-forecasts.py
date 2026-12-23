@@ -9,6 +9,7 @@ Fixed before the first forecast:
   one that opens (09:30 New York) after that save.
 - A prediction runs from that open to the close of the fifth session, against SPY,
   dividends included. Above 50 it says the stock wins, below 50 that it loses.
+- Forecasts count from FIRST_DAY. The ones before were pilots of a thinner mandate.
 - Skipped and counted: repeated tickers, lines past the tenth, no prices, and stocks
   under $10 or $20M a day over the 20 sessions before.
 - Score: the return over SPY in the predicted direction, minus 0.2% for trading.
@@ -23,13 +24,14 @@ import json
 import re
 import subprocess
 import sys
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 CONTAINER = "printer-paper"
 STRATEGY = "news-forecast"
 NEW_YORK = ZoneInfo("America/New_York")
+FIRST_DAY = "2026-12-28"
 HOLD, COST, FIRST_LOOK, FINAL_LOOK = 5, 0.002, 40, 130
 LINE = re.compile(r"^\W*([A-Z][A-Z.]{0,6})\W*\|\s*(\d{1,2})\s*%?\s*\|")
 
@@ -107,6 +109,8 @@ def score(notes: list[tuple[datetime, str]], bars: Bars, today: str) -> dict[str
     scored_days: set[str] = set()
     for saved, content in notes:
         at = next((i for i, moment in enumerate(opens) if moment > saved), None)
+        if at is not None and days[at] < FIRST_DAY:
+            continue
         picks = parse(content)
         if at is None or at + HOLD > len(days):
             waiting += len(picks)
@@ -188,7 +192,9 @@ def report(result: dict[str, Any]) -> str:
 
 def inside(user: str, code: str, argument: str) -> Any:
     command = ["docker", "exec", "-i", "-u", user, CONTAINER, "python3", "-I", "-", argument]
-    out = subprocess.run(command, input=code, capture_output=True, text=True, check=True)
+    out = subprocess.run(command, input=code, capture_output=True, text=True, check=False)
+    if out.returncode:
+        sys.exit(out.stderr.strip().splitlines()[-1])
     return json.loads(out.stdout)
 
 
@@ -199,9 +205,10 @@ def main() -> None:
         return
     symbols = sorted({s for _, content in notes for s, _ in parse(content)} | {"SPY"})
     start = datetime.fromtimestamp(notes[0][0].timestamp() - 45 * 86400, UTC).date()
-    today = datetime.now(NEW_YORK).date().isoformat()
-    bars = inside("root", BARS, json.dumps([symbols, str(start), today]))
-    sys.stdout.write(report(score(notes, bars, today)) + "\n")
+    today = datetime.now(NEW_YORK).date()
+    # The free data plan refuses a range that reaches into the last 15 minutes.
+    bars = inside("root", BARS, json.dumps([symbols, str(start), str(today - timedelta(days=1))]))
+    sys.stdout.write(report(score(notes, bars, str(today))) + "\n")
 
 
 if __name__ == "__main__":

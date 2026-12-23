@@ -109,8 +109,11 @@ def test_forecasts_parse_and_keep_their_first_version() -> None:
     assert scorer.first_versions(rows) == [(datetime(2026, 7, 1, 12, tzinfo=UTC), "first")]
 
 
-def test_forecasts_score_from_the_next_open_to_the_fifth_close() -> None:
+def test_forecasts_score_from_the_next_open_to_the_fifth_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     scorer = _load("score-forecasts.py")
+    monkeypatch.setattr(scorer, "FIRST_DAY", "2026-01-01")
     up, down = [100.0] * 25 + [104.0] * 10, [100.0] * 25 + [97.0] * 10
     days, bars = _bars({"SPY": [100.0] * 35, "UP": up, "DOWN": down, "CHEAP": [5.0] * 35})
     content = "UP | 80 | x\nDOWN | 30 | x\nCHEAP | 60 | x\nGONE | 60 | x"
@@ -125,6 +128,9 @@ def test_forecasts_score_from_the_next_open_to_the_fifth_close() -> None:
     assert [round(x["gross"], 6) for x in result["done"]] == [0.04, 0.03]
     after = scorer.score([(before + timedelta(minutes=2), content)], bars, "2027-01-01")
     assert after["done"][0]["day"] == days[22]
+    monkeypatch.setattr(scorer, "FIRST_DAY", days[22])
+    assert scorer.score([(before, content)], bars, "2027-01-01")["done"] == []
+    monkeypatch.setattr(scorer, "FIRST_DAY", "2026-01-01")
     # The fifth session must have closed: on that day itself the forecast still runs.
     assert scorer.score([(before, content)], bars, days[25])["waiting"] == 4
 
@@ -144,6 +150,7 @@ def test_forecast_scorer_prints_its_report(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     scorer = _load("score-forecasts.py")
+    monkeypatch.setattr(scorer, "FIRST_DAY", "2026-01-01")
     days, bars = _bars({"SPY": [100.0] * 35, "UP": [100.0] * 25 + [104.0] * 10})
     note = ["s-forecast-1", "UP | 80 | x", f"{days[21]}T12:00:00+00:00"]
     monkeypatch.setattr(scorer, "inside", lambda user, *_: [note] if user == "printer" else bars)
