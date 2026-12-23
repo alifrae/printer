@@ -138,3 +138,19 @@ def test_forecast_verdict_follows_the_fixed_rules() -> None:
     assert verdict(130, 0.01, 0.008, 2.5, 0.01) == "EDGE"
     assert verdict(130, 0.01, 0.008, 2.5, -0.01) == "DROP"
     assert verdict(130, 0.01, 0.008, 1.9, 0.01) == "DROP"
+
+
+def test_forecast_scorer_prints_its_report(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    scorer = _load("score-forecasts.py")
+    days, bars = _bars({"SPY": [100.0] * 35, "UP": [100.0] * 25 + [104.0] * 10})
+    note = ["s-forecast-1", "UP | 80 | x", f"{days[21]}T12:00:00+00:00"]
+    monkeypatch.setattr(scorer, "inside", lambda user, *_: [note] if user == "printer" else bars)
+    scorer.main()
+    out = capsys.readouterr().out
+    assert "1 finished predictions on 1 days; 0 still running, 0 skipped" in out
+    assert "mean after costs:         +3.80%" in out
+    monkeypatch.setattr(scorer, "inside", lambda *_: [])
+    scorer.main()
+    assert capsys.readouterr().out == "No forecasts saved yet.\n"

@@ -22,6 +22,7 @@ Fixed before the first forecast:
 import json
 import re
 import subprocess
+import sys
 from datetime import UTC, datetime, time
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -194,11 +195,13 @@ def inside(user: str, code: str, argument: str) -> Any:
 def main() -> None:
     notes = first_versions(inside("printer", NOTES, STRATEGY))
     if not notes:
+        sys.stdout.write("No forecasts saved yet.\n")
         return
     symbols = sorted({s for _, content in notes for s, _ in parse(content)} | {"SPY"})
     start = datetime.fromtimestamp(notes[0][0].timestamp() - 45 * 86400, UTC).date()
     today = datetime.now(NEW_YORK).date().isoformat()
-    inside("root", BARS, json.dumps([symbols, str(start), today]))
+    bars = inside("root", BARS, json.dumps([symbols, str(start), today]))
+    sys.stdout.write(report(score(notes, bars, today)) + "\n")
 
 
 if __name__ == "__main__":
