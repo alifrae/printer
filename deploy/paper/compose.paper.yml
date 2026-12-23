@@ -12,6 +12,13 @@ services:
       - "127.0.0.1:${PRINTER_PORT:-8097}:8080"
     volumes: !override
       - printer-data:/home/printer/.printer
+      # Read live: a new or edited strategy needs no image build.
+      - type: bind
+        source: ../../strategies
+        target: /app/strategies
+        read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: ${PRINTER_ENV_FILE:-/var/lib/printer-paper-config/.env}
         target: /etc/printer/env

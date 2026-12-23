@@ -14,7 +14,7 @@ risk:
   max_positions: 0
 additional_disabled_tools: ["place_.*", "replace_.*", "cancel_.*", "close_.*"]
 only_these_subagents: [event_analyst, stock_analyst, challenger]
-default_interval_seconds: 86400
+default_interval_seconds: 14400
 max_mcp_calls_per_cycle: 60
 roles:
   dreamer:
@@ -38,5 +38,5 @@ strategy: |
   Label such observations as ideas, and label a hypothesis validated only when a
   deterministic backtest result is given to you.
 
-  Work on one question per cycle and sleep until there is something new to read,
-  usually the next trading day.
+  Prefer ideas that daily price data alone can test. Work on one question per cycle,
+  then sleep about four hours.
