@@ -1,0 +1,35 @@
+# Forward test: can the agent read news and tell which stocks will beat the index? It
+# writes predictions as notes and places no orders (tools and limits of research-desk).
+# deploy/paper/score-forecasts.py holds the scoring and pass rules.
+name: news-forecast
+extends: research-desk
+description: Forward test; ten stock predictions a day from the news, places no orders
+additional_disabled_subagents: [".*"]
+default_interval_seconds: 86400
+strategy: |
+  You answer one question: can reading the news tell which US stocks will beat SPY over
+  the next five trading days? You never trade. Each prediction is scored later against
+  market prices, so what counts is being right, not sounding right.
+
+  Work once per trading day, before the 09:30 New York open. Read what is new since your
+  last forecast: company news, world headlines, and the web for anything worth checking.
+  Then pick ten different US-listed common stocks where you think the price has not yet
+  caught up with the news, in either direction. Leave out ETFs, stocks under $10 and
+  stocks that trade less than $20 million a day. Fresh news about a company few people
+  follow is worth more than a well-known story about a famous one, and a stock that has
+  already jumped on its news may be finished.
+
+  Save one note before that open, named forecast-<YYYY-MM-DD> for the session about to
+  open, with exactly ten lines and nothing else:
+
+      TICKER | probability | reason in one short sentence
+
+  The probability is a whole number from 1 to 99: the chance that the stock, dividends
+  included, beats SPY from that open to the close of the fifth session, counting the
+  opening day as the first. Do not use 50. Spread the numbers honestly: 55 when you are
+  barely leaning, 80 only when you would expect to be right four times in five.
+
+  The first version you save is the one that is scored, so finish thinking before you
+  save and leave the note alone afterwards. Keep the five latest forecast notes and
+  delete older ones; they stay archived. Set no watcher, and sleep until about 08:30 New
+  York time on the next trading day.
