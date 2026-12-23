@@ -336,6 +336,9 @@ class PortfolioRiskLimits(BaseModel):
     max_symbol_exposure: Decimal | None = None
     # Same cap as a fraction of total account equity (stricter of the two wins).
     max_symbol_exposure_pct: Decimal | None = None
+    # Max $ held or on order across every session, at cost (option spreads at max loss),
+    # whatever the broker account's balance. While set, no session may open a short.
+    max_total_exposure: Decimal | None = None
 
     @model_validator(mode="after")
     def _validate(self) -> PortfolioRiskLimits:
@@ -345,6 +348,9 @@ class PortfolioRiskLimits(BaseModel):
             self.max_account_drawdown <= 0 or self.max_account_drawdown > 1
         ):
             msg = f"max_account_drawdown must be in (0, 1], got {self.max_account_drawdown}"
+            raise ValueError(msg)
+        if self.max_total_exposure is not None and self.max_total_exposure <= 0:
+            msg = f"max_total_exposure must be positive, got {self.max_total_exposure}"
             raise ValueError(msg)
         if self.max_symbol_exposure is not None and self.max_symbol_exposure <= 0:
             msg = f"max_symbol_exposure must be positive, got {self.max_symbol_exposure}"
@@ -368,6 +374,7 @@ class PortfolioRiskLimits(BaseModel):
             self.max_account_drawdown is not None
             or self.max_symbol_exposure is not None
             or self.max_symbol_exposure_pct is not None
+            or self.max_total_exposure is not None
         )
 
     @property

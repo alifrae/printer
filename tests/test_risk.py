@@ -2328,3 +2328,78 @@ class TestRestingShortSales:
             pending_sell_notional={"XYZ": PendingSells(_D("8"), _D("800"))},
         )
         assert result.passed, result.reason
+
+
+class TestTotalExposure:
+    @staticmethod
+    def _manager(cap: str = "2000", **limits: object) -> RiskManager:
+        return RiskManager(
+            RiskLimits.model_validate(limits),
+            PortfolioRiskLimits(max_total_exposure=Decimal(cap)),
+        )
+
+    @staticmethod
+    def _buy(qty: str) -> OrderRequest:
+        return OrderRequest(
+            symbol="AAPL",
+            qty=Decimal(qty),
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            limit_price=Decimal("100"),
+        )
+
+    def test_allows_up_to_the_cap(self) -> None:
+        result = self._manager().check_order(
+            self._buy("5"), virtual_positions=[], account_exposure=Decimal("1500")
+        )
+        assert result.passed
+
+    def test_refuses_past_the_cap(self) -> None:
+        result = self._manager().check_order(
+            self._buy("6"), virtual_positions=[], account_exposure=Decimal("1500")
+        )
+        assert result.rejection_kind is RejectionKind.TOTAL_EXPOSURE
+        assert "$500.00 of room is left under the limit" in result.reason
+
+    def test_refuses_an_order_it_cannot_value(self) -> None:
+        order = OrderRequest(symbol="AAPL", qty=Decimal("1"), side=OrderSide.BUY)
+        result = self._manager().check_order(order, virtual_positions=[])
+        assert result.rejection_kind is RejectionKind.NO_PRICE_AVAILABLE
+
+    def test_exits_pass_when_over_the_cap(self) -> None:
+        order = OrderRequest(symbol="AAPL", qty=Decimal("10"), side=OrderSide.SELL)
+        result = self._manager().check_order(
+            order,
+            virtual_positions=[_make_position("AAPL", Decimal("10"))],
+            account_exposure=Decimal("9000"),
+        )
+        assert result.passed
+
+    def test_disables_shorting_the_strategy_allows(self) -> None:
+        rm = self._manager(allow_short=True)
+        order = OrderRequest(
+            symbol="AAPL",
+            qty=Decimal("1"),
+            side=OrderSide.SELL,
+            order_type=OrderType.LIMIT,
+            limit_price=Decimal("100"),
+        )
+        result = rm.check_order(order, virtual_positions=[])
+        assert not rm.can_short("AAPL")
+        assert result.rejection_kind is RejectionKind.SELL_QTY
+
+    def test_applies_to_contracts(self) -> None:
+        result = self._manager("100").check_contract_order(
+            ticker="MKT",
+            action=ContractAction.BUY,
+            side=ContractSide.YES,
+            count=Decimal("10"),
+            price_dollars=Decimal("0.60"),
+            virtual_positions=[],
+            account_exposure=Decimal("95"),
+        )
+        assert result.rejection_kind is RejectionKind.TOTAL_EXPOSURE
+
+    def test_cap_must_be_positive(self) -> None:
+        with pytest.raises(ValueError, match="max_total_exposure must be positive"):
+            PortfolioRiskLimits(max_total_exposure=Decimal("0"))

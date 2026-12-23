@@ -39,11 +39,13 @@ from printer.mcp.tools.market.execution import (
     THESIS_DESCRIPTION,
     execute_broker_call,
     no_position_error,
+    order_locks,
     raise_on_risk_failure,
     record_vbook_order_and_fill,
 )
 from printer.mcp.tools.market.risk_context import (
     account_drawdown_value,
+    account_exposure_value,
     collect_contract_event_context,
     collect_risk_context,
 )
@@ -844,7 +846,8 @@ async def place_prediction_order(
     vbook_sym = vbook_symbol(ticker, order_req.side)
 
     # Lock spans risk-check → submit → record so concurrent placements can't bypass cumulative caps.
-    async with vbook.session_order_lock(session_id):
+    trade_side = OrderSide.BUY if order_req.action == ContractAction.BUY else OrderSide.SELL
+    async with order_locks(state, session_id, trade_side):
         rctx = await collect_risk_context(
             vbook,
             state.tracker,
@@ -914,12 +917,11 @@ async def place_prediction_order(
             realized_pnl=rctx.realized_pnl,
             current_drawdown=rctx.current_drawdown,
             account_drawdown=await account_drawdown_value(state),
+            account_exposure=await account_exposure_value(state),
             event_ctx=event_ctx,
             series_ticker=series_ticker,
         )
         await raise_on_risk_failure(state, log, risk_result, order_req, count=count, action=action)
-
-        trade_side = OrderSide.BUY if order_req.action == ContractAction.BUY else OrderSide.SELL
 
         order = await execute_broker_call(
             state,

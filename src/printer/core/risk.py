@@ -119,6 +119,7 @@ class RejectionKind(StrEnum):
     MAX_DRAWDOWN = "max_drawdown"
     ACCOUNT_DRAWDOWN = "account_drawdown"
     SYMBOL_CONCENTRATION = "symbol_concentration"
+    TOTAL_EXPOSURE = "total_exposure"
     MAX_ORDER_VALUE = "max_order_value"
     MAX_POSITION_VALUE = "max_position_value"
     MAX_EXPOSURE = "max_exposure"
@@ -350,7 +351,11 @@ class RiskManager:
 
     def can_short(self, symbol: str) -> bool:
         """Whether a sell of *symbol* past the held long opens a short here."""
-        return self.limits.allow_short and is_equity_symbol(symbol)
+        return (
+            self.limits.allow_short
+            and self.portfolio.max_total_exposure is None
+            and is_equity_symbol(symbol)
+        )
 
     def check_price(self, order: OrderRequest, quote: Decimal | None) -> Decimal | None:
         """Per-share price ``check_order`` values *order* at, given the market's *quote*."""
@@ -455,6 +460,7 @@ class RiskManager:
         account_drawdown: Decimal = ZERO,
         account_symbol_notional: Decimal = ZERO,
         account_symbol_cap: Decimal | None = None,
+        account_exposure: Decimal = ZERO,
         replacing: ReservationChange | None = None,
     ) -> RiskCheckResult:
         """Evaluate every check and report the first failure.
@@ -510,6 +516,8 @@ class RiskManager:
                 every session, for the account-level concentration check.
             account_symbol_cap: Per-symbol account notional ceiling, or None
                 when no account concentration cap is configured.
+            account_exposure: Dollars held or on order across every session,
+                for ``max_total_exposure``.
             replacing: Set on a replace, whose original's reservation already
                 counts in ``account_symbol_notional``. The concentration check
                 gates what the replacement reserves beyond it in place of the
@@ -559,6 +567,9 @@ class RiskManager:
                 commits_no_more = increase <= ZERO
                 if price is not None:
                     concentration_notional = increase
+        # None when the order can't be valued, which the total cap refuses.
+        unvalued = price is None or (replacing is not None and replacing.after is None)
+        added_exposure = None if unvalued else concentration_notional
 
         if shortable and is_sell:
             sell_check = RiskCheckResult(
@@ -592,6 +603,9 @@ class RiskManager:
             self._check_max_loss(realized_pnl, risk_reducing),
             self._check_max_drawdown(current_drawdown, risk_reducing),
             self._check_account_drawdown(account_drawdown, risk_reducing),
+            self._check_total_exposure(
+                account_exposure, added_exposure, risk_reducing or commits_no_more
+            ),
             self._check_symbol_concentration(
                 order.symbol,
                 account_symbol_notional,
@@ -653,6 +667,7 @@ class RiskManager:
         realized_pnl: Decimal = ZERO,
         current_drawdown: Decimal = ZERO,
         account_drawdown: Decimal = ZERO,
+        account_exposure: Decimal = ZERO,
     ) -> RiskCheckResult:
         """Run risk checks for a multi-leg options spread.
 
@@ -688,6 +703,7 @@ class RiskManager:
             self._check_max_loss(realized_pnl, risk_reducing=False),
             self._check_max_drawdown(current_drawdown, risk_reducing=False),
             self._check_account_drawdown(account_drawdown, risk_reducing=False),
+            self._check_total_exposure(account_exposure, cost_basis, risk_reducing=False),
             self._check_dte_bounds(order.legs[0].symbol, risk_reducing=False),
         ]
 
@@ -776,6 +792,7 @@ class RiskManager:
         realized_pnl: Decimal = ZERO,
         current_drawdown: Decimal = ZERO,
         account_drawdown: Decimal = ZERO,
+        account_exposure: Decimal = ZERO,
         event_ctx: ContractEventContext | None = None,
         series_ticker: str | None = None,
     ) -> RiskCheckResult:
@@ -821,6 +838,13 @@ class RiskManager:
         else:
             cost_per_contract = price_dollars
 
+        checks.append(
+            self._check_total_exposure(
+                account_exposure,
+                None if cost_per_contract is None else count * cost_per_contract,
+                is_sell,
+            )
+        )
         checks.append(
             self._check_opposite_contract(
                 ticker, side, is_sell, virtual_positions, opposite_open_buy_qty
@@ -1126,6 +1150,41 @@ class RiskManager:
                 rejection_kind=RejectionKind.ACCOUNT_DRAWDOWN,
             )
         return RiskCheckResult(passed=True, reason="Account drawdown within limit")
+
+    def _check_total_exposure(
+        self, account_exposure: Decimal, added: Decimal | None, risk_reducing: bool
+    ) -> RiskCheckResult:
+        """Block entries that take what every session holds or has on order past
+        ``max_total_exposure``. *added* is None when the order can't be valued."""
+        cap = self.portfolio.max_total_exposure
+        if cap is None:
+            return RiskCheckResult(passed=True, reason="No max_total_exposure limit")
+        if risk_reducing:
+            return RiskCheckResult(
+                passed=True, reason="Risk-reducing orders allowed during total exposure limit"
+            )
+        if added is None:
+            return RiskCheckResult(
+                passed=False,
+                reason=(
+                    "Cannot evaluate the account-wide capital limit — no price available. "
+                    "Use a limit order or retry when market data is available."
+                ),
+                rejection_kind=RejectionKind.NO_PRICE_AVAILABLE,
+            )
+        if account_exposure + added > cap:
+            room = max(cap - account_exposure, ZERO)
+            return RiskCheckResult(
+                passed=False,
+                reason=(
+                    f"Account-wide safety limit: ${account_exposure:.2f} is held or on order "
+                    f"across all strategies (limit ${cap:.2f}). This order adds "
+                    f"${added:.2f}; ${room:.2f} of room is left under the limit. "
+                    f"Closing positions is allowed. {_BACKSTOP_NOTE}"
+                ),
+                rejection_kind=RejectionKind.TOTAL_EXPOSURE,
+            )
+        return RiskCheckResult(passed=True, reason="Total exposure within limit")
 
     def _check_symbol_concentration(
         self,

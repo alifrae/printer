@@ -1069,6 +1069,19 @@ def _spread(
     return MultilegOrderRequest(legs=legs, qty=qty, limit_price=Decimal(limit_price))
 
 
+def test_total_exposure_cap_counts_a_spreads_max_loss() -> None:
+    rm = RiskManager(RiskLimits(), PortfolioRiskLimits(max_total_exposure=Decimal("450")))
+    spread = _spread(
+        legs=[_leg(strike=95, call=False, buy=True), _leg(strike=100, call=False, buy=False)],
+        limit_price="-1.00",
+    )
+    assert rm.check_multileg_order(
+        spread, virtual_positions=[], account_exposure=Decimal("50")
+    ).passed
+    refused = rm.check_multileg_order(spread, virtual_positions=[], account_exposure=Decimal("51"))
+    assert refused.rejection_kind is RejectionKind.TOTAL_EXPOSURE
+
+
 class TestComputeSpreadMaxLoss:
     def test_debit_call_vertical(self) -> None:
         # Long 100C / short 105C, $1 debit → max loss = $100 per spread

@@ -29,9 +29,14 @@ from printer.support.utils import (
     position_unit_price,
     underlying_symbol,
 )
-from printer.tracking.models import OrderLog
+from printer.tracking.models import OrderLog, PositionRow, row_to_position
 from printer.tracking.store import TrackingStore
-from printer.trading.models import TERMINAL_ORDER_STATUSES, OrderSide, Position
+from printer.trading.models import (
+    TERMINAL_ORDER_STATUSES,
+    OrderSide,
+    Position,
+    position_values,
+)
 from printer.trading.orders import PendingSells
 from printer.trading.prediction import (
     decompose_contract_positions,
@@ -200,6 +205,7 @@ class PortfolioRiskContext:
     account_drawdown: Decimal = ZERO
     account_symbol_notional: Decimal = ZERO
     account_symbol_cap: Decimal | None = None
+    account_exposure: Decimal = ZERO
 
 
 async def account_drawdown_value(state: BaseServerState) -> Decimal:
@@ -207,6 +213,29 @@ async def account_drawdown_value(state: BaseServerState) -> Decimal:
     if state.settings.portfolio_risk.max_account_drawdown is None:
         return ZERO
     return await state.tracker.get_account_drawdown()
+
+
+async def account_exposure_value(state: BaseServerState) -> Decimal:
+    """Dollars held or on order across every session, at cost, or ZERO when the
+    limit is off."""
+    if state.settings.portfolio_risk.max_total_exposure is None:
+        return ZERO
+    # Orders before positions: a fill booked between the two reads counts twice, never zero.
+    pending = await state.tracker.get_pending_buy_notional_by_symbol(None)
+    by_symbol = await state.tracker.get_all_virtual_positions_by_symbol()
+    by_session: defaultdict[str, list[PositionRow]] = defaultdict(list)
+    for rows in by_symbol.values():
+        for row in rows:
+            by_session[row["session_id"]].append(row)
+    held = sum(
+        (
+            value
+            for rows in by_session.values()
+            for value in position_values(row_to_position(row) for row in rows)
+        ),
+        ZERO,
+    )
+    return held + sum(pending.values(), ZERO)
 
 
 async def _account_equity(state: EquityServerState) -> Decimal:
@@ -230,7 +259,8 @@ async def collect_portfolio_risk_context(
     price: Decimal | None,
     is_sell: bool,
 ) -> PortfolioRiskContext:
-    """Account-wide drawdown + per-underlying exposure for the portfolio backstop.
+    """Account-wide drawdown, capital in use and per-underlying exposure for the
+    portfolio backstop.
 
     No-op (all-clear default) when no account-wide limit is set — the
     cross-session queries only run when a limit is actually configured.
@@ -247,8 +277,12 @@ async def collect_portfolio_risk_context(
     if not portfolio.is_active():
         return PortfolioRiskContext()
 
+    account_exposure = ZERO if is_sell else await account_exposure_value(state)
     if is_sell or not (portfolio.symbol_exposure_configured and state.market.is_spot):
-        return PortfolioRiskContext(account_drawdown=await account_drawdown_value(state))
+        return PortfolioRiskContext(
+            account_drawdown=await account_drawdown_value(state),
+            account_exposure=account_exposure,
+        )
 
     # Fan out the independent account-wide reads — drawdown, cross-session
     # positions and unfilled buys, and (only when a pct cap is set) account equity.
@@ -301,6 +335,7 @@ async def collect_portfolio_risk_context(
         account_drawdown=account_drawdown,
         account_symbol_notional=account_symbol_notional,
         account_symbol_cap=cap,
+        account_exposure=account_exposure,
     )
 
 

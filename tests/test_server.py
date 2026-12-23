@@ -6921,6 +6921,29 @@ class TestPortfolioRiskContext:
         pctx = await collect_portfolio_risk_context(state, "AAPL", Decimal("100"), is_sell=False)
         assert pctx.account_symbol_cap == Decimal("25000")  # 25% of aggregate equity 100k
 
+    async def test_total_exposure_spans_sessions_and_unfilled_orders(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        portfolio = PortfolioRiskLimits(max_total_exposure=Decimal("4000"))
+        await tracking_store.create_session("other", "strat", "t", "t", MarketType.STOCKS)
+        await seed_position(tracking_store, "other", "MSFT", "10", "100", "0")
+        states = []
+        for session_id in ("sess-a", "sess-b"):
+            state = await _make_stock_state(tracking_store, session_id=session_id)
+            state.settings = make_settings(portfolio_risk=portfolio)
+            state.risk.portfolio = portfolio
+            states.append(state)
+        states[1].virtual_book = states[0].virtual_book
+        _accept_unfilled(*states)
+
+        # $1000 held elsewhere plus sess-a's unfilled $1500 leave $1500 of room.
+        await place_stock_order(symbol="AAPL", qty=10.0, side="buy", ctx=make_ctx(states[0]))
+        with pytest.raises(ToolError, match=r"\$2500\.00 is held or on order"):
+            await place_stock_order(symbol="AAPL", qty=11.0, side="buy", ctx=make_ctx(states[1]))
+        states[1].broker.submit_order.assert_not_called()
+        await place_stock_order(symbol="AAPL", qty=10.0, side="buy", ctx=make_ctx(states[1]))
+        states[1].broker.submit_order.assert_called_once()
+
     async def test_place_order_rejects_over_concentration(
         self, tracking_store: TrackingStore
     ) -> None:

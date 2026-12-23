@@ -35,6 +35,7 @@ from printer.mcp.state import (
 )
 from printer.mcp.tools.market.risk_context import (
     account_drawdown_value,
+    account_exposure_value,
     collect_portfolio_risk_context,
     collect_risk_context,
     leg_sale_pending_sells,
@@ -127,8 +128,8 @@ def _extract_cancel_fills(
 
 
 @asynccontextmanager
-async def _order_locks(
-    state: EquityServerState, session_id: str, side: OrderSide
+async def order_locks(
+    state: BaseServerState, session_id: str, side: OrderSide
 ) -> AsyncIterator[None]:
     """Locks spanning risk-check → submit → record for the order paths.
 
@@ -623,7 +624,7 @@ async def place_order_impl(
         log.warning("order_invalid", error=error_text(e), side=side, qty=qty, notional=notional)
         raise
 
-    async with _order_locks(state, session_id, order_req.side):
+    async with order_locks(state, session_id, order_req.side):
         rctx = await collect_risk_context(
             vbook,
             state.tracker,
@@ -683,6 +684,7 @@ async def place_order_impl(
             account_drawdown=pctx.account_drawdown,
             account_symbol_notional=pctx.account_symbol_notional,
             account_symbol_cap=pctx.account_symbol_cap,
+            account_exposure=pctx.account_exposure,
         )
         order = await _check_risk_and_submit(
             state,
@@ -851,7 +853,7 @@ async def place_spread_impl(
     log = log.bind(underlying=underlying)
 
     # Lock spans risk-check → submit → record so concurrent placements can't bypass cumulative caps.
-    async with vbook.session_order_lock(session_id):
+    async with order_locks(state, session_id, OrderSide.BUY):
         rctx = await collect_risk_context(
             vbook,
             state.tracker,
@@ -870,6 +872,7 @@ async def place_spread_impl(
             realized_pnl=rctx.realized_pnl,
             current_drawdown=rctx.current_drawdown,
             account_drawdown=await account_drawdown_value(state),
+            account_exposure=await account_exposure_value(state),
         )
         order = await _check_risk_and_submit(
             state,
@@ -1045,7 +1048,7 @@ async def replace_order_impl(
     except (ValueError, KeyError) as e:
         raise ToolError(f"Invalid replacement parameters: {format_validation_error(e)}") from None
 
-    async with _order_locks(state, session_id, eff_side):
+    async with order_locks(state, session_id, eff_side):
         rctx = await collect_risk_context(
             vbook,
             state.tracker,
@@ -1096,6 +1099,7 @@ async def replace_order_impl(
             account_drawdown=pctx.account_drawdown,
             account_symbol_notional=pctx.account_symbol_notional,
             account_symbol_cap=pctx.account_symbol_cap,
+            account_exposure=pctx.account_exposure,
             replacing=_replacement_reservation(original, eff_qty, price),
         )
         await raise_on_risk_failure(state, log, risk_result, risk_req, log_event="replace_rejected")
