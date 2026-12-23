@@ -338,6 +338,27 @@ class TestAlpacaEstimateFeeInBase:
         # qty * rate = 2 * 0.0025 = 0.005
         assert fee == Decimal("0.005")
 
+    @pytest.mark.parametrize(
+        ("symbol", "filled", "held"),
+        [
+            ("BTC/USD", "0.000525683", "0.000524368"),
+            ("ETH/USD", "0.015822985", "0.015783427"),
+            ("LINK/USD", "1.478535362", "1.474839023"),
+        ],
+    )
+    def test_crypto_buy_nets_to_what_alpaca_holds(
+        self, alpaca: AlpacaBroker, symbol: str, filled: str, held: str
+    ) -> None:
+        """Alpaca's answers to market buys: the position gains the net cut (not
+        rounded) to the 9 decimal places it holds."""
+        fee = alpaca.estimate_fee_in_base(
+            symbol=symbol,
+            filled_qty=Decimal(filled),
+            filled_avg_price=Decimal("1"),
+            side=OrderSide.BUY,
+        )
+        assert Decimal(filled) - fee == Decimal(held)
+
     def test_crypto_sell_returns_zero(self, alpaca: AlpacaBroker) -> None:
         """Sell fees are charged in USD (see ``estimate_fee``), not base asset."""
         fee = alpaca.estimate_fee_in_base(

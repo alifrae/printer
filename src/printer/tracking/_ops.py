@@ -1,11 +1,11 @@
 """Ops monitor mixin — CRUD for ops_runs and ops_findings."""
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from printer.support.types import AgentRole
 from printer.tracking._converters import row_to_ops_finding, row_to_ops_run
-from printer.tracking._helpers import _now, _now_iso, _parse_dt, _ts, outcome_columns
+from printer.tracking._helpers import _now_iso, _parse_dt, _ts, outcome_columns
 from printer.tracking._runs import RunsMixin
 from printer.tracking.models import (
     DEPLOY_CHURN_REASONS,
@@ -15,9 +15,6 @@ from printer.tracking.models import (
     OpsRunRow,
     OutcomeCounts,
 )
-
-# Findings and their operator outcomes are deleted after this.
-OPS_RETENTION_DAYS = 30
 
 
 class OpsMixin(RunsMixin):
@@ -142,6 +139,7 @@ class OpsMixin(RunsMixin):
     ) -> list[OpsFindingRow]:
         """Get recent findings, newest first; ``severity_first`` puts critical ahead of warning.
 
+        ``since`` keeps open ones and those raised or given an outcome at or after it;
         ``open_only`` keeps untriaged ones.
         """
         query = "SELECT * FROM ops_findings"
@@ -151,8 +149,8 @@ class OpsMixin(RunsMixin):
             clauses.append("severity = ?")
             params.append(severity)
         if since is not None:
-            clauses.append("created_at >= ?")
-            params.append(_ts(since))
+            clauses.append("(outcome IS NULL OR created_at >= ? OR outcome_at >= ?)")
+            params.extend([_ts(since)] * 2)
         if open_only:
             clauses.append("outcome IS NULL")
         if clauses:
@@ -284,13 +282,3 @@ class OpsMixin(RunsMixin):
             "`WHERE history_search MATCH '\"term\"'`, not LIKE."
         )
         return "\n".join(lines)
-
-    async def cleanup_old_ops_data(self, retention_days: int = OPS_RETENTION_DAYS) -> int:
-        """Delete ops runs older than *retention_days* with every row of theirs.
-
-        Returns the number of runs deleted.
-        """
-        cutoff = _ts(_now() - timedelta(days=retention_days))
-        return await self._delete_runs(
-            "agent_type = ? AND created_at < ?", (AgentRole.OPS_MONITOR.value, cutoff)
-        )

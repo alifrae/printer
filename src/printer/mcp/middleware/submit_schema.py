@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from printer.mcp.run_context import RunContextRegistry
 
 
-def _wrap_output(schema: dict[str, Any]) -> dict[str, Any]:
+def wrap_output(schema: dict[str, Any]) -> dict[str, Any]:
     """Wrap a model's JSON schema as the ``submit_output(output=...)`` input.
 
     Keeps the ``output`` wrapper (so the tool's ``output: dict`` signature is
@@ -66,7 +66,7 @@ class SubmitOutputSchemaMiddleware(Middleware):
         run_context = resolve_run_context_from_request(self._registry)
         if run_context is None or run_context.output_model is None:
             return tools
-        schema = _wrap_output(run_context.output_model.model_json_schema())
+        schema = wrap_output(run_context.output_model.model_json_schema())
         return [
             tool.model_copy(update={"parameters": schema}) if tool.name == SUBMIT_FN_NAME else tool
             for tool in tools

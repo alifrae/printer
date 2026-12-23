@@ -16,6 +16,7 @@ from printer.trading.models import Order, OrderSide
 EQUITY_SELL_FEE_PER_SHARE = Decimal("0.000195")  # FINRA TAF
 EQUITY_SEC_FEE_RATE = Decimal("0.0000206")  # SEC Section 31 fee (sells only)
 CRYPTO_FEE_RATE = Decimal("0.0025")  # 0.25% taker at base tier
+CRYPTO_QTY_QUANTUM = Decimal("0.000000001")  # Alpaca holds crypto to 9 decimal places
 
 # Conservative pre-exchange estimate. Real per-contract regulatory fees
 # (~$0.03 OCC + ~$0.02 ORF + tiny SEC §31 + FINRA TAF on sells) total

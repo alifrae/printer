@@ -54,6 +54,7 @@ from tests.helpers import (
     mock_kalshi_client,
     mock_mcp_host,
     mock_session_brokers,
+    start_then_stop,
     wire_batch_markets,
 )
 
@@ -365,6 +366,14 @@ class TestRecordsTheClose:
         assert "Printer was down" not in "".join(await _notices(tracking_store, sid))
         summary = SettlementSummary.from_settlement(settled).model_dump()
         assert "note" not in summary and "source" not in summary
+
+    async def test_a_session_just_stopped(
+        self, manager: StrategyManager, tracking_store: TrackingStore
+    ) -> None:
+        sid = await start_then_stop(manager, "noop")
+        await _hold(tracking_store, sid, "EXMPL", "10", "100")
+        closed = await manager.record_external_close(sid, "EXMPL", Decimal("110"))
+        assert (closed.closed, closed.remaining) == (Decimal(10), ZERO)
 
     async def test_repeating_it_changes_nothing(
         self, manager: StrategyManager, tracking_store: TrackingStore

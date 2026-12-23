@@ -282,6 +282,7 @@ class OrdersMixin(OrderVersionsMixin):
         status: str | None = None,
         replacement_fill_checked: int | None = None,
         stop_price: Decimal | None = None,
+        qty: Decimal | None = None,
         if_status: str | None = None,
     ) -> bool:
         """Update order fields; only the passed (non-None) fields are written,
@@ -291,6 +292,7 @@ class OrdersMixin(OrderVersionsMixin):
             "status": status,
             "replacement_fill_checked": replacement_fill_checked,
             "stop_price": _opt_str(stop_price),
+            "qty": _opt_str(qty),
         }
         sets = {col: val for col, val in updates.items() if val is not None}
         if not sets:

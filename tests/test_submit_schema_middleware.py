@@ -20,7 +20,7 @@ from pydantic import BaseModel
 
 from printer.config import RiskLimits, Settings
 from printer.harnesses.models import CycleReport
-from printer.mcp.middleware.submit_schema import SubmitOutputSchemaMiddleware, _wrap_output
+from printer.mcp.middleware.submit_schema import SubmitOutputSchemaMiddleware, wrap_output
 from printer.mcp.run_context import (
     AgentRunContext,
     OutputCapture,
@@ -87,13 +87,13 @@ def _const_call_next(tools: list[Tool]) -> Callable[[object], Coroutine[Any, Any
     return _call_next
 
 
-# ── _wrap_output ────────────────────────────────────────────────────────────
+# ── wrap_output ─────────────────────────────────────────────────────────────
 
 
 def test_wrap_output_types_output_to_model_and_lifts_defs() -> None:
     schema = CycleReport.model_json_schema()
     assert "$defs" in schema  # CycleReport nests WatcherSpec
-    wrapped = _wrap_output(schema)
+    wrapped = wrap_output(schema)
     assert wrapped["type"] == "object"
     assert wrapped["required"] == ["output"]
     assert wrapped["additionalProperties"] is False
@@ -112,7 +112,7 @@ def test_wrap_output_without_defs_omits_key() -> None:
 
     schema = Flat.model_json_schema()
     assert "$defs" not in schema
-    assert "$defs" not in _wrap_output(schema)
+    assert "$defs" not in wrap_output(schema)
 
 
 # ── on_list_tools logic (mocked request) ────────────────────────────────────

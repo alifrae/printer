@@ -7,10 +7,10 @@
 # one cycle, quiet on most days, the memory update after it and a few watcher
 # checks; about once a week, a review of its recent cycles runs too. On a Claude
 # subscription, each of those runs counts toward its usage limits. On an API key,
-# expect roughly $2 to $3 a trading day at list prices, and more on the
-# first day, when it researches and buys the portfolio. That is an estimate from
-# my sessions, which ran at a higher effort than this file sets, so it should be
-# the upper end; a session that wakes more often costs more. The
+# expect roughly $2 to $3 a trading day at list prices, whatever the allocation,
+# and more on the first day, when it researches and buys the portfolio. That is an
+# estimate from my sessions, which ran at a higher effort than this file sets, so
+# it should be the upper end; a session that wakes more often costs more. The
 # instance's ops monitor is a separate daily cost, about one more cycle;
 # OPS_MONITOR_ENABLED=false in .env turns it off. The session's dashboard page
 # shows what it has cost.

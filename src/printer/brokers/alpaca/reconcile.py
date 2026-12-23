@@ -352,9 +352,10 @@ def _build_orphan_broker_infos(all_orders: list[Order]) -> list[BrokerOrderInfo]
                 continue
             spread: list[BrokerOrderInfo] = []
             for leg in o.legs:
-                # Legs always have populated symbol/side (only mleg parents are nullable).
-                if leg.symbol is None or leg.side is None:
-                    raise RuntimeError("Spread leg missing symbol/side")
+                # Legs always have symbol, side and qty (an mleg parent lacks the first two,
+                # a notional order the qty).
+                if leg.symbol is None or leg.side is None or leg.qty is None:
+                    raise RuntimeError("Spread leg missing symbol/side/qty")
                 spread.append(
                     BrokerOrderInfo(
                         order_id=leg.id,
@@ -393,7 +394,7 @@ def _build_orphan_broker_infos(all_orders: list[Order]) -> list[BrokerOrderInfo]
                 client_order_id=o.client_order_id,
                 symbol=o.symbol,
                 side=o.side,
-                qty=o.qty,
+                qty=o.qty or ZERO,  # a notional order reports none
                 filled_qty=o.filled_qty,
                 filled_avg_price=o.filled_avg_price,
                 status=o.status.value,

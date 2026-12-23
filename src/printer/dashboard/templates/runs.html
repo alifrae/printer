@@ -9,7 +9,7 @@
     </hgroup>
 </div>
 
-<form method="get" action="/runs" class="filter-bar">
+<form method="get" action="/runs" class="filter-bar" data-live>
     <select name="agent_type" aria-label="Agent type" onchange="this.form.submit()">
         <option value="" {% if not agent_type_filter %}selected{% endif %}>All types</option>
         {% for opt in agent_type_options %}

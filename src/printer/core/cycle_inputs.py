@@ -172,8 +172,7 @@ async def build_performance_context(store: TrackingStore, session_id: str) -> st
 
     # Anchor P&L to the session's true first snapshot — the windowed fetch
     # above drops the session start once it exceeds the row cap. Alpha stays
-    # windowed (its benchmark leg needs per-snapshot weights) and labels its
-    # window start.
+    # windowed and labels its window start.
     baseline = await store.get_first_portfolio_snapshot(session_id)
     metrics = compute_portfolio_metrics(snapshots, baseline=baseline)
 

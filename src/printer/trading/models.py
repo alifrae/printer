@@ -492,7 +492,9 @@ class Order(BaseModel):
 
     id: str
     symbol: str | None = None
-    qty: Dec
+    # None on an order sized by notional, which the broker reports without a qty.
+    qty: Dec | None = Field(default=None, exclude_if=lambda v: v is None)
+    notional: Dec | None = Field(default=None, exclude_if=lambda v: v is None)
     filled_qty: Dec
     side: OrderSide | None = None
     order_type: OrderType

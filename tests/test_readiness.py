@@ -1,12 +1,13 @@
 """What this instance needs before it can run a strategy."""
 
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
 from printer.brokers.names import BrokerName
-from printer.config import Settings
+from printer.config import OPENAI_API_BASE_URL, CustomOpenAISettings, OpenAIAuthMode, Settings
 from printer.core.readiness import (
     SignIn,
     keys_refusal,
@@ -19,6 +20,7 @@ from printer.core.readiness import (
 )
 from printer.harnesses.claude_agent_sdk import ClaudeCodeLogin
 from printer.harnesses.custom.openai_auth import AuthStatus
+from printer.harnesses.custom.openai_provider import VALID_EFFORTS
 from printer.support.credentials import Credential, Credentials
 from printer.support.model_config import RoleConfig, RoleDefaults
 from printer.support.types import AgentHarnessType, MarketType
@@ -27,6 +29,11 @@ from tests.helpers import confined_settings, make_strategy
 
 CLAUDE = AgentHarnessType.CLAUDE_AGENT_SDK
 _GPT = AgentHarnessType.CUSTOM_OPENAI
+_LOCAL = "http://127.0.0.1:11434/v1"
+_NO_WINDOW = (
+    f"No context window is known for standin-pro-1 at {_LOCAL}: set "
+    "CUSTOM_OPENAI__CONTEXT_WINDOW to the window the server gives it, in tokens"
+)
 _API_KEY = SignIn("API key (billed)", confirmed=True)
 _CLAUDE_CODE = SignIn(
     "signed in through Claude Code's own login", confirmed=True, machine_login=True
@@ -220,6 +227,64 @@ class TestRefusals:
         refusal = sign_in_refusal(settings, make_strategy(harness=harness), set())
         label = {CLAUDE: "Claude", AgentHarnessType.CODEX: "Codex CLI"}.get(harness, "OpenAI")
         assert refusal == f"Needs a sign-in for {label} ({harness}): {next_step}"
+
+    @pytest.mark.parametrize(
+        ("base_url", "custom", "light", "harness", "refusal"),
+        [
+            pytest.param(
+                _LOCAL, {"model": "standin-pro-1"}, None, _GPT, _NO_WINDOW, id="no-window"
+            ),
+            pytest.param(
+                _LOCAL,
+                {"model": "standin-pro-1", "effort": "turbo", "context_window": 32_768},
+                None,
+                _GPT,
+                f"Invalid effort 'turbo', must be one of {sorted(VALID_EFFORTS)}",
+                id="unknown-effort",
+            ),
+            pytest.param(
+                _LOCAL,
+                {},
+                RoleConfig(harness=_GPT, model="standin-pro-1"),
+                AgentHarnessType.NOOP,
+                _NO_WINDOW,
+                id="a-role-off-the-agents-harness",
+            ),
+            pytest.param(
+                _LOCAL,
+                {"model": "standin-pro-1", "context_window": 32_768},
+                None,
+                _GPT,
+                None,
+                id="window-set",
+            ),
+            pytest.param(
+                OPENAI_API_BASE_URL,
+                {"model": "gpt-unlisted"},
+                None,
+                _GPT,
+                None,
+                id="openai-guesses-200k",
+            ),
+        ],
+    )
+    def test_a_custom_openai_run_its_harness_cant_build(
+        self,
+        base_url: str,
+        custom: dict[str, Any],
+        light: RoleConfig | None,
+        harness: AgentHarnessType,
+        refusal: str | None,
+    ):
+        """The provider's own reason, for the agent or a role on custom_openai: an effort
+        it can't send, or a model with no known window off OpenAI's endpoint."""
+        endpoint = CustomOpenAISettings(
+            auth_mode=OpenAIAuthMode.API_KEY, api_key="placeholder", base_url=base_url, **custom
+        )
+        settings = Settings(
+            custom_openai=endpoint, models=RoleDefaults(light=light or RoleConfig())
+        )
+        assert start_refusal(settings, make_strategy(harness=harness, model="")) == refusal
 
 
 class TestUnsignedRoles:

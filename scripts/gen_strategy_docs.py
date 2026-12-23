@@ -50,8 +50,8 @@ docstrings. Edit those, then run `uv run s gen_strategy_docs`. -->
 
 A strategy is a YAML file anywhere under `strategies/`, named after its `name`. \
 [`strategies/examples/`](../strategies/examples/) has one to start with \
-(`example-etf-portfolio`), one per market, a variant built with `extends`, and a scripted \
-one: copy one under a new name to start your own, and see [Writing a strategy]\
+(`example-etf-portfolio`), one per market, a variant built with `extends`, and two scripted \
+ones: copy one under a new name to start your own, and see [Writing a strategy]\
 (writing-strategies.md) for what to put in it. An \
 unset field takes the global setting its description names (its default in parentheses), \
 or has no effect.

@@ -29,7 +29,12 @@ from printer.harnesses.custom.openai_auth import (
     PlanPausedError,
     TokenUnavailableError,
 )
-from printer.harnesses.custom.openai_provider import OpenAIResponsesProvider, classify
+from printer.harnesses.custom.openai_provider import (
+    OpenAIResponsesProvider,
+    ProbeProvider,
+    catalog_gap,
+    classify,
+)
 from printer.harnesses.custom.openai_record import AuthFiles, save_record
 from printer.harnesses.custom.types import (
     ImageChunk,
@@ -345,9 +350,9 @@ async def test_strict_covers_every_zero_arg_tool() -> None:
 def test_the_cycle_report_submit_schema_stays_non_strict() -> None:
     """The cycle report's decoding mode is pinned: a change to it is deliberate."""
     from printer.harnesses.models import CycleReport
-    from printer.mcp.middleware.submit_schema import _wrap_output
+    from printer.mcp.middleware.submit_schema import wrap_output
 
-    schema = _wrap_output(CycleReport.model_json_schema())
+    schema = wrap_output(CycleReport.model_json_schema())
     p = OpenAIResponsesProvider("gpt-6-sol", "low", auth=FakeOpenAIAuth())
     [converted] = p.convert_tools(
         [ToolSchema(name="submit_output", description="", input_schema=schema)]
@@ -1211,7 +1216,7 @@ async def test_a_response_completed_after_a_pause_resets_its_step(
     await p.aclose()
 
 
-# ── Billing, healthcheck ────────────────────────────────────────────────────
+# ── Billing, endpoint check ─────────────────────────────────────────────────
 
 
 async def test_an_api_key_run_is_billed(tmp_path: Path) -> None:
@@ -1299,91 +1304,79 @@ async def test_summarize_discards_a_partial_summary_on_reset(
     assert text_out == "the real summary" and usage.input_tokens == 5
 
 
-def _catalog_handler(
-    catalog: dict[str, Any], server: FakeResponsesServer
-) -> Callable[[httpx.Request], httpx.Response]:
-    """*catalog* verbatim at /models; *server* answers the rest."""
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/models"):
-            server.paths.append(request.url.path)
-            return httpx.Response(200, json=catalog)
-        return server.handle(request)
-
-    return handler
-
-
 @pytest.mark.parametrize(
-    "catalog",
+    ("catalog", "gap"),
     [
         # The plan's catalog: slugs, with efforts.
-        {"models": [{"slug": "gpt-6.2-sol", "supported_reasoning_levels": [{"effort": "max"}]}]},
+        (
+            {
+                "models": [
+                    {"slug": "gpt-6.2-sol", "supported_reasoning_levels": [{"effort": "max"}]}
+                ]
+            },
+            None,
+        ),
         # An API key's: ids, no efforts (logged as unknown, not refused).
-        {"data": [{"id": "gpt-6.2-sol"}]},
-    ],
-)
-async def test_the_healthcheck_checks_the_catalog_then_a_tool_round_trip(
-    catalog: dict[str, Any],
-) -> None:
-    server = FakeResponsesServer(models={})
-    p = OpenAIResponsesProvider("gpt-6.2-sol", "max", auth=FakeOpenAIAuth())
-    p._client = httpx.AsyncClient(transport=httpx.MockTransport(_catalog_handler(catalog, server)))
-    await p.healthcheck()
-    await p.aclose()
-    assert server.paths == ["/v1/models", "/v1/responses", "/v1/responses"]
-    call, answer = server.bodies
-    # Shaped as a run's turn: the configured effort, function tools, then hosted search.
-    assert call["reasoning"] == {"effort": "max", "summary": "auto"}
-    assert [t.get("name", t["type"]) for t in call["tools"]] == ["get_check_code", "web_search"]
-    assert (call["tool_choice"], call["stream"]) == ("auto", True)
-    replayed = [item["type"] for item in answer["input"][2:]]
-    assert replayed == ["function_call", "function_call_output"]
-
-
-@pytest.mark.parametrize(
-    ("catalog", "reason"),
-    [
+        ({"data": [{"id": "gpt-6.2-sol"}]}, None),
         ({"data": [{"id": "gpt-6-luna"}]}, "isn't listed"),
         (
             {"models": [{"slug": "gpt-6.2-sol", "supported_reasoning_levels": ["low"]}]},
-            "doesn't offer effort max",
+            "doesn't offer effort max (it lists low)",
         ),
     ],
 )
-async def test_the_healthcheck_refuses_a_missing_model_or_effort(
-    catalog: dict[str, Any], reason: str
+async def test_the_catalog_reads_both_shapes_and_names_a_missing_model_or_effort(
+    catalog: dict[str, Any], gap: str | None
 ) -> None:
-    from printer.harnesses.custom.provider import ProviderError
+    p = OpenAIResponsesProvider("gpt-6.2-sol", "max", auth=FakeOpenAIAuth())
+    p._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=catalog))
+    )
+    assert catalog_gap(await p.catalog(), "gpt-6.2-sol", "max") == gap
+    await p.aclose()
+
+
+async def test_the_round_trip_is_shaped_as_a_runs_turns() -> None:
+    from printer.harnesses.models import CycleReport
+    from printer.mcp.middleware.submit_schema import wrap_output
 
     server = FakeResponsesServer(models={})
-    p = OpenAIResponsesProvider("gpt-6.2-sol", "max", auth=FakeOpenAIAuth())
-    p._client = httpx.AsyncClient(transport=httpx.MockTransport(_catalog_handler(catalog, server)))
-    with pytest.raises(ProviderError, match=reason):
-        await p.healthcheck()
+    p = ProbeProvider("gpt-6.2-sol", "max", auth=FakeOpenAIAuth())
+    p._client = server.client()
+    await p.round_trip()
     await p.aclose()
-    assert server.bodies == []
+    call, answer = server.bodies
+    # The configured effort, function tools (the check's, then the cycle report's), then
+    # hosted search.
+    assert call["reasoning"] == {"effort": "max", "summary": "auto"}
+    names = [t.get("name", t["type"]) for t in call["tools"]]
+    assert names == ["get_check_code", "submit_output", "web_search"]
+    assert call["tools"][1]["parameters"] == wrap_output(CycleReport.model_json_schema())
+    assert (call["tool_choice"], call["stream"]) == ("auto", True)
+    replayed = [item["type"] for item in answer["input"][2:]]
+    assert replayed == ["function_call", "function_call_output"]
 
 
 def _checked(
     server: FakeResponsesServer,
     effort: str = "low",
     handler: Callable[[httpx.Request], httpx.Response] | None = None,
-) -> OpenAIResponsesProvider:
-    p = OpenAIResponsesProvider("qwen3:32b", effort, auth=_local())
+) -> ProbeProvider:
+    p = ProbeProvider("qwen3:32b", effort, auth=_local())
     p._client = httpx.AsyncClient(transport=httpx.MockTransport(handler or server.handle))
     return p
 
 
-async def test_the_healthcheck_fails_a_model_that_never_calls_the_tool() -> None:
+async def test_the_round_trip_fails_a_model_that_never_calls_the_tool() -> None:
     from printer.harnesses.custom.provider import ProviderError
 
     p = _checked(FakeResponsesServer(models={"qwen3:32b": None}, calls_tools=False))
     with pytest.raises(ProviderError, match="without calling the check's tool"):
-        await p.healthcheck()
+        await p.round_trip()
     await p.aclose()
 
 
-async def test_the_healthcheck_fails_an_answer_that_ignores_the_tool_result() -> None:
+async def test_the_round_trip_fails_a_report_that_ignores_the_tool_result() -> None:
     from printer.harnesses.custom.provider import ProviderError
 
     server = FakeResponsesServer(models={"qwen3:32b": None})
@@ -1394,22 +1387,22 @@ async def test_the_healthcheck_fails_an_answer_that_ignores_the_tool_result() ->
         return server.handle(request)
 
     p = _checked(server, handler=forgetful)
-    with pytest.raises(ProviderError, match=r"didn't answer with the code.*recovered"):
-        await p.healthcheck()
+    with pytest.raises(ProviderError, match=r"didn't submit its report with the code.*recovered"):
+        await p.round_trip()
     await p.aclose()
 
 
-async def test_the_healthcheck_reports_a_server_that_refuses_the_reasoning_field() -> None:
+async def test_the_round_trip_reports_a_server_that_refuses_the_reasoning_field() -> None:
     """Ollama's answer to reasoning for a model that can't reason; effort none passes."""
     from printer.harnesses.custom.provider import ProviderError
 
     server = FakeResponsesServer(models={"qwen3:32b": ["low"]}, refuses_reasoning=True)
     p = _checked(server)
     with pytest.raises(ProviderError, match=r"client_error.*does not support thinking"):
-        await p.healthcheck()
+        await p.round_trip()
     await p.aclose()
     p = _checked(server, effort="none")
-    await p.healthcheck()
+    await p.round_trip()
     await p.aclose()
     assert not any("reasoning" in body for body in server.bodies[1:])
 
@@ -1724,19 +1717,17 @@ async def test_subagents_on_the_shared_provider_send_the_plan_shape(
 
 
 async def test_the_plan_check_round_trips_in_the_plan_shape(tmp_path: Path) -> None:
-    """``printer setup``'s check on a plan sign-in sends the namespace and replays the
-    check's call in it."""
+    """The endpoint check on a plan sign-in sends the namespace and replays the check's
+    call in it."""
     files = AuthFiles(tmp_path / "auth")
     save_record(files, make_sign_in_record(files, expires_at=4_102_444_800.0))
     plan = ChatGPTPlanAuth(files, web_search=True, user_agent="printer/test")
     server = FakeResponsesServer(models={"gpt-6.2-sol": ["max"]})
-    p = OpenAIResponsesProvider("gpt-6.2-sol", "max", auth=plan)
+    p = ProbeProvider("gpt-6.2-sol", "max", auth=plan)
     p._client = server.client()
-    await p.healthcheck()
+    await p.round_trip()
     await p.aclose()
     call, answer = server.bodies
-    assert call["tools"] == [
-        _NAMESPACE | {"tools": p.convert_tools([openai_provider._CHECK_TOOL])[0]["tools"]},
-        _SEARCH,
-    ]
+    [grouped] = p.convert_tools([openai_provider._CHECK_TOOL, openai_provider._CHECK_REPORT])
+    assert call["tools"] == [_NAMESPACE | {"tools": grouped["tools"]}, _SEARCH]
     assert [(c["name"], c["namespace"]) for c in _calls(answer)] == [("get_check_code", "tools")]

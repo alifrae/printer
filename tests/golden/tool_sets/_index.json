@@ -8,6 +8,7 @@
   "example-dollar-cost-average": "example-dollar-cost-average.txt",
   "example-etf-portfolio": "example-etf-portfolio.txt",
   "example-etf-portfolio-custom-openai": "example-etf-portfolio-custom-openai.txt",
+  "example-news-checked-buy": "example-dollar-cost-average.txt",
   "example-options-trader": "example-options-trader.txt",
   "example-prediction-trader": "example-prediction-trader.txt",
   "example-stock-trader": "example-etf-portfolio.txt",

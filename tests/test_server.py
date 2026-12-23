@@ -17,13 +17,17 @@ import pytest
 import structlog
 import structlog.testing
 from fastmcp.exceptions import ToolError
+from fastmcp.tools import Tool
+from mcp.types import TextContent
 from pydantic_core import to_json
 
 from printer.brokers import BrokerName
 from printer.brokers.alpaca.broker import AlpacaBroker
-from printer.brokers.alpaca.client import AlpacaAPIError
+from printer.brokers.alpaca.client import AlpacaAPIError, parse_order
 from printer.brokers.alpaca.reconcile import reconcile_alpaca
 from printer.config import PortfolioRiskLimits, RiskLimits
+from printer.core.ledger_check import verify_session_ledger
+from printer.dashboard.routes._formatting import format_fill_rows, format_order_rows
 from printer.mcp.responses import PAGE_BUDGET_CHARS
 from printer.mcp.state import StockServerState, get_state
 from printer.mcp.tools.common import get_current_time
@@ -85,6 +89,8 @@ from printer.mcp.tools.orders import (
     get_portfolio,
     get_positions,
 )
+from printer.prompts.builder import _format_recent_fills
+from printer.prompts.order_lines import format_order_line
 from printer.support.alerts import AlertEvent, AlertManager
 from printer.support.types import AgentRole, MarketType
 from printer.support.utils import AGGREGATE_SESSION_ID, ZERO, opt_decimal
@@ -6511,7 +6517,221 @@ class TestGetTradeHistory:
         assert result.round_trips[1].entry_price == Decimal("150")
 
 
+def _alpaca_order_json(**overrides: object) -> dict[str, Any]:
+    """Alpaca's response to a simple day market buy of AAPL by quantity."""
+    data: dict[str, Any] = {
+        "id": "ord-1",
+        "client_order_id": "ptr-test",
+        "symbol": "AAPL",
+        "qty": "2",
+        "notional": None,
+        "filled_qty": "0",
+        "filled_avg_price": None,
+        "side": "buy",
+        "type": "market",
+        "time_in_force": "day",
+        "status": "pending_new",
+        "order_class": "",
+        "position_intent": "buy_to_open",
+        "submitted_at": "2026-03-02T15:00:00Z",
+        "filled_at": None,
+        "expires_at": "2026-03-02T21:00:00Z",
+        "extended_hours": False,
+        "legs": None,
+    }
+    return data | overrides
+
+
+def _agent_reads(tool: Callable[..., Any], result: object) -> str:
+    """The text an agent reads when *tool* returns *result*, registered as the server does."""
+    content = Tool.from_function(tool, output_schema=None).convert_result(result).content
+    assert len(content) == 1 and isinstance(content[0], TextContent)
+    return content[0].text
+
+
+async def _filled_order_surfaces(state: StockServerState, broker_fill: Order) -> dict[str, object]:
+    """Reconcile the broker's filled order, then read it back off every surface that
+    shows a finished order (fields that change per run left out)."""
+    await _reconcile_test_session(state, [broker_fill])
+    store, ctx = state.tracker, make_ctx(state)
+    row = await store.get_session_order(broker_fill.id)
+    assert row is not None
+    fills = await store.get_fill_events("test-session")
+    volatile = {"client_order_id", "created_at", "updated_at", "timestamp"}
+    order_json = (await get_order(order_id=broker_fill.id, ctx=ctx)).model_dump(mode="json")
+    fill_json = (await get_fill_history(ctx=ctx)).fills[0].model_dump(mode="json")
+    cursor = await store._conn.execute(
+        "SELECT COUNT(*) FROM order_versions WHERE order_id = ?", (broker_fill.id,)
+    )
+    versions = await cursor.fetchone()
+    assert versions is not None
+    return {
+        "journal": format_order_line(row),
+        "recent_fills": _format_recent_fills(fills),
+        "get_order": {k: v for k, v in order_json.items() if k not in volatile},
+        "get_fill_history": {k: v for k, v in fill_json.items() if k not in volatile},
+        "dashboard_order_qty": format_order_rows([row])[0]["qty"],
+        "dashboard_fill_progress": format_fill_rows(fills)[0]["progress"],
+        "order_versions": versions[0],
+    }
+
+
 class TestNotionalOrders:
+    async def test_qty_order_result_unchanged(self, tracking_store: TrackingStore) -> None:
+        """An order sized by quantity reads exactly as it always has: no notional key."""
+        state = await _make_stock_state(tracking_store)
+        state.broker.submit_order.return_value = parse_order(_alpaca_order_json())
+
+        result = await place_stock_order(symbol="AAPL", qty=2, side="buy", ctx=make_ctx(state))
+
+        assert _agent_reads(place_stock_order, result) == (
+            '{"id":"ord-1","symbol":"AAPL","qty":"2","filled_qty":"0","side":"buy",'
+            '"order_type":"market","time_in_force":"day","status":"pending_new",'
+            '"limit_price":null,"stop_price":null,"trail_percent":null,"trail_price":null,'
+            '"hwm":null,"filled_avg_price":null,"submitted_at":"2026-03-02T15:00:00Z",'
+            '"filled_at":null,"expires_at":"2026-03-02T21:00:00Z","client_order_id":"ptr-test",'
+            '"extended_hours":false,"order_class":"simple","legs":null,"replaced_by":null,'
+            '"replaces":null,"position_intent":"buy_to_open","ratio_qty":null}'
+        )
+
+    async def test_notional_result_states_the_amount_not_a_zero_qty(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        """A working dollar-amount order reads back the amount ordered and no quantity:
+        the broker sizes it at the fill."""
+        state = await _make_stock_state(tracking_store)
+        state.broker.submit_order.return_value = parse_order(
+            _alpaca_order_json(qty=None, notional="300")
+        )
+
+        result = await place_stock_order(
+            symbol="AAPL", notional=300.0, side="buy", ctx=make_ctx(state)
+        )
+
+        body = json.loads(_agent_reads(place_stock_order, result))
+        assert list(body)[:4] == ["id", "symbol", "notional", "filled_qty"]
+        assert "qty" not in body
+        assert (body["notional"], body["filled_qty"], body["status"]) == ("300", "0", "pending_new")
+        # The scripted client parses the result back into the model.
+        assert Order.model_validate(body) == result
+
+    async def test_notional_result_after_fill_shows_the_filled_qty(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        state = await _make_stock_state(tracking_store)
+        state.broker.submit_order.return_value = parse_order(
+            _alpaca_order_json(
+                qty=None,
+                notional="300",
+                status="filled",
+                filled_qty="1.993355481",
+                filled_avg_price="150.5",
+                filled_at="2026-03-02T15:00:01Z",
+            )
+        )
+
+        result = await place_stock_order(
+            symbol="AAPL", notional=300.0, side="buy", ctx=make_ctx(state)
+        )
+
+        body = json.loads(_agent_reads(place_stock_order, result))
+        assert "qty" not in body
+        assert (body["notional"], body["filled_qty"], body["filled_avg_price"]) == (
+            "300",
+            "1.993355481",
+            "150.5",
+        )
+
+    async def test_filled_notional_order_reads_as_the_qty_that_filled(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        """A filled dollar-amount order reads as the quantity that filled, never as a
+        partial fill of the estimate it was placed at; the books still come from the fill."""
+        state = await _make_stock_state(tracking_store)  # mid 150: 300 estimates 2 shares
+        state.broker.submit_order.return_value = parse_order(
+            _alpaca_order_json(qty=None, notional="300")
+        )
+        await place_stock_order(symbol="AAPL", notional=300.0, side="buy", ctx=make_ctx(state))
+
+        surfaces = await _filled_order_surfaces(
+            state,
+            parse_order(
+                _alpaca_order_json(
+                    qty=None,
+                    notional="300",
+                    status="filled",
+                    filled_qty="1.99",
+                    filled_avg_price="150.5",
+                )
+            ),
+        )
+
+        assert surfaces["journal"] == "BUY 1.99 AAPL market fill@$150.50 (filled)"
+        assert surfaces["recent_fills"] == "- AAPL: BUY 1.99 filled @ $150.50"
+        order, fill = surfaces["get_order"], surfaces["get_fill_history"]
+        assert isinstance(order, dict) and isinstance(fill, dict)
+        assert (order["qty"], order["filled_qty"], order["status"]) == ("1.99", "1.99", "filled")
+        assert (fill["total_filled_qty"], fill["total_qty"]) == ("1.99", "1.99")
+        assert surfaces["dashboard_order_qty"] == "1.99"
+        assert surfaces["dashboard_fill_progress"] == "1.99/1.99"
+        position = await state.virtual_book.get_position("test-session", "AAPL")
+        assert position is not None and position.qty == Decimal("1.99")
+        assert await verify_session_ledger(tracking_store, "test-session") == []
+
+    async def test_filled_qty_order_reads_as_before(self, tracking_store: TrackingStore) -> None:
+        """An order placed by quantity reads exactly as it always has once filled, and
+        its row isn't rewritten."""
+        state = await _make_stock_state(tracking_store)
+        state.broker.submit_order.return_value = parse_order(_alpaca_order_json())
+        await place_stock_order(symbol="AAPL", qty=2, side="buy", ctx=make_ctx(state))
+
+        surfaces = await _filled_order_surfaces(
+            state,
+            parse_order(
+                _alpaca_order_json(status="filled", filled_qty="2", filled_avg_price="150.5")
+            ),
+        )
+
+        assert surfaces == {
+            "journal": "BUY 2 AAPL market fill@$150.50 (filled)",
+            "recent_fills": "- AAPL: BUY 2 filled @ $150.50",
+            "get_order": {
+                "order_id": "ord-1",
+                "symbol": "AAPL",
+                "side": "buy",
+                "order_type": "market",
+                "qty": "2",
+                "limit_price": None,
+                "stop_price": None,
+                "trail_percent": None,
+                "time_in_force": "day",
+                "expires_at": "2026-03-02T21:00:00+00:00",
+                "extended_hours": False,
+                "filled_qty": "2",
+                "filled_avg_price": "150.5",
+                "status": "filled",
+                "total_fees": "0",
+                "parent_order_id": None,
+                "order_class": "simple",
+                "thesis": None,
+                "invalidation": None,
+            },
+            "get_fill_history": {
+                "order_id": "ord-1",
+                "symbol": "AAPL",
+                "side": "buy",
+                "fill_qty": "2",
+                "fill_price": "150.5",
+                "total_filled_qty": "2",
+                "total_qty": "2",
+                "order_type": "market",
+                "limit_price": None,
+            },
+            "dashboard_order_qty": "2",
+            "dashboard_fill_progress": "2/2",
+            "order_versions": 2,
+        }
+
     async def test_notional_buy_submits_dollars_records_synthetic_qty(
         self, tracking_store: TrackingStore
     ) -> None:
@@ -6523,7 +6743,7 @@ class TestNotionalOrders:
         state.broker.submit_order.return_value = Order(
             id="ord-notional",
             symbol="AAPL",
-            qty=Decimal("0"),  # broker reports qty=null for notional orders
+            notional=Decimal("300"),
             filled_qty=Decimal("0"),
             side=OrderSide.BUY,
             order_type=OrderType.MARKET,

@@ -63,6 +63,7 @@ from tests.helpers import (
     seed_position,
     seed_session,
     seed_stopped_session,
+    start_then_stop,
 )
 
 
@@ -2052,6 +2053,16 @@ class TestLiquidateSession:
         await tracking_store.mark_session_running(sid)
         assert await manager.liquidate_session(sid) is None
 
+    async def test_a_session_just_stopped_is_liquidated(
+        self, settings: Settings, tracking_store: TrackingStore
+    ):
+        manager = _make_manager(settings, tracking_store)
+        sid = await start_then_stop(manager, "noop")
+        await seed_position(tracking_store, sid, "AAPL", "10", "100.00", "0")
+        with patch(self._RECON, new_callable=AsyncMock):
+            result = await manager.liquidate_session(sid)
+        assert result == LiquidationResult(closed=1, cancel_failed=[], close_failed=[])
+
     async def test_no_positions_skips_reconciliation(
         self, settings: Settings, tracking_store: TrackingStore
     ):
@@ -2953,6 +2964,15 @@ class TestDeleteSession:
         await tracking_store.mark_session_running(sid)
         assert await manager.delete_session(sid) is None
         assert await tracking_store.get_session(sid) is not None
+
+    async def test_a_session_just_stopped_is_deleted(
+        self, settings: Settings, tracking_store: TrackingStore
+    ) -> None:
+        manager = _make_manager(settings, tracking_store)
+        sid = await start_then_stop(manager, "noop")
+        result = await manager.delete_session(sid)
+        assert result == LiquidationResult(closed=0, cancel_failed=[], close_failed=[])
+        assert await tracking_store.get_session(sid) is None
 
     async def test_flat_session_deleted(
         self, settings: Settings, tracking_store: TrackingStore

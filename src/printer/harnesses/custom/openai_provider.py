@@ -87,8 +87,10 @@ from printer.harnesses.custom.types import (
     Usage,
     UsageEvent,
 )
-from printer.harnesses.models import OPENAI_WEB_SEARCH_TOOL
+from printer.harnesses.models import OPENAI_WEB_SEARCH_TOOL, CycleReport
 from printer.harnesses.openai_common import estimate_openai_cost, openai_web_search_text
+from printer.mcp.middleware.submit_schema import wrap_output
+from printer.mcp.tools.meta.structured_output import SUBMIT_FN_NAME
 from printer.support.backoff import backoff
 from printer.support.model_config import (
     DEFAULT_CONTEXT_WINDOW,
@@ -124,8 +126,9 @@ _STRICT_KEYWORDS = frozenset(
 # One-shot completions (web-fetch summarizer, content probe) carry no system prompt.
 _FALLBACK_SYSTEM = "You are a helpful assistant."
 
-# The healthcheck's round trip: the model calls this tool, then answers with the
-# code its result carries, which no model can guess.
+# The endpoint check's round trip: the model calls this tool, then submits a cycle's
+# report, as a run ends, quoting the code the tool's result carries, which no model
+# can guess.
 _CHECK_TOOL = ToolSchema(
     name="get_check_code",
     description="Returns the code for a connectivity check.",
@@ -136,9 +139,24 @@ _CHECK_TOOL = ToolSchema(
         "additionalProperties": False,
     },
 )
+_CHECK_REPORT = ToolSchema(
+    name=SUBMIT_FN_NAME,
+    description="Submit your final structured output.",
+    input_schema=wrap_output(CycleReport.model_json_schema()),
+)
 _CHECK_PROMPT = (
-    'Call get_check_code with check set to "setup". Then reply with the code it '
-    "returns and nothing else."
+    'Call get_check_code with check set to "setup". Then call submit_output with the '
+    "output's summary set to the code it returns, and nothing else."
+)
+
+# The answers a run can't read, named by the endpoint check.
+NOT_A_STREAM = (
+    "answered with one JSON body, not an event stream: custom_openai needs the Responses "
+    "API's streaming (stream: true)"
+)
+FINAL_ONLY = (
+    "streamed its output only in the final response.completed event: custom_openai reads "
+    "each item from its response.output_item.done event"
 )
 
 VALID_EFFORTS: frozenset[str] = frozenset(
@@ -379,7 +397,7 @@ class OpenAIResponsesProvider(Provider[_ResponsesTemplate]):
         self.model = model
         self.effort = effort
         self._wire_effort = wire_effort(effort, auth.base_url)
-        self.context_window = _context_window(model, auth)
+        self.context_window = resolve_context_window(model, auth.base_url, auth.context_window)
         self._auth = auth
         self.billed = auth.billed
         self._web_search = auth.web_search and native_web_search
@@ -454,51 +472,6 @@ class OpenAIResponsesProvider(Provider[_ResponsesTemplate]):
                 "tools": functions,
             }
         ]
-
-    async def healthcheck(self) -> None:
-        """The model is in the endpoint's catalog (and its effort, when the catalog
-        lists efforts), and it makes a tool-call round trip in requests shaped as a
-        run's: it calls a tool, then answers from the tool's result."""
-        if gap := catalog_gap(await self.catalog(), self.model, self._wire_effort):
-            raise ProviderError(f"{self.model} {gap} at {self._auth.base_url}/models")
-        template = self.prepare(system="You are running a connectivity check.", tools=[_CHECK_TOOL])
-        messages: list[Message] = [Message(role="user", content=[TextBlock(text=_CHECK_PROMPT)])]
-        turn = await self._check_turn(template, messages)
-        if _CHECK_TOOL.name not in {call.name for call in turn.tool_calls()}:
-            raise ProviderError(
-                f"{self.model} answered without calling the check's tool: runs need function "
-                f"calling from the model and from {self._auth.base_url}"
-            )
-        code = f"{secrets.randbelow(1_000_000):06d}"
-        results: list[ContentBlock] = [
-            ToolResultBlock(tool_use_id=call.id, content=f"The code is {code}.")
-            for call in turn.tool_calls()
-        ]
-        messages += [turn, Message(role="user", content=results)]
-        reply = (await self._check_turn(template, messages)).text_only()
-        if code not in reply:
-            raise ProviderError(
-                f"{self.model} didn't answer with the code from the tool's result: {reply[:200]!r}"
-            )
-
-    async def _check_turn(
-        self, template: _ResponsesTemplate, messages: list[Message]
-    ) -> AssistantMessage:
-        """One healthcheck turn, assembled as a run assembles it."""
-        turn = AssistantMessage()
-        stream = self.stream(template=template, messages=messages)
-        async with contextlib.aclosing(stream) as events:
-            async for event in events:
-                if isinstance(event, StreamResetEvent):
-                    turn = AssistantMessage()
-                elif isinstance(event, ProviderErrorEvent):
-                    error = AuthError if event.kind == "auth" else ProviderError
-                    raise error(f"check request failed ({event.kind}): {event.message}")
-                elif isinstance(event, MessageStopEvent):
-                    return turn
-                else:
-                    turn.apply(event)
-        raise ProviderError("check request ended without a response")
 
     async def catalog(self) -> dict[str, list[str] | None]:
         """The endpoint's models, each with its listed efforts (None when unlisted)."""
@@ -1037,20 +1010,123 @@ class OpenAIResponsesProvider(Provider[_ResponsesTemplate]):
             )
 
 
+class ProbeProvider(OpenAIResponsesProvider):
+    """A run's provider for the endpoint check, with its ``round_trip``. Its requests are
+    a run's; it also keeps what the endpoint answered that a run doesn't report, and ends
+    a request at once on a stream a run can't read, with the reason (``NOT_A_STREAM``,
+    ``FINAL_ONLY``)."""
+
+    # The last refused /responses request's HTTP status and error fields.
+    status: int | None = None
+    error: ApiError = ApiError()
+    # The reason a stream couldn't be read, when one couldn't.
+    unreadable: str | None = None
+    # Each completed response's usage object, None where it had none.
+    usages: tuple[object, ...] = ()
+    # Whether the stream being read has sent an output_item.done event.
+    _saw_item_done: bool = False
+
+    async def round_trip(self) -> list[AssistantMessage]:
+        """A tool call, then the final report, in requests shaped as a run's: the model
+        calls a tool, then submits a cycle report quoting the tool's result. Returns its
+        two turns."""
+        template = self.prepare(
+            system="You are running a connectivity check.", tools=[_CHECK_TOOL, _CHECK_REPORT]
+        )
+        messages: list[Message] = [Message(role="user", content=[TextBlock(text=_CHECK_PROMPT)])]
+        turn = await self._check_turn(template, messages)
+        if _CHECK_TOOL.name not in {call.name for call in turn.tool_calls()}:
+            raise ProviderError(
+                f"{self.model} answered without calling the check's tool: runs need function "
+                f"calling from the model and from {self._auth.base_url}"
+            )
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        results: list[ContentBlock] = [
+            ToolResultBlock(tool_use_id=call.id, content=f"The code is {code}.")
+            for call in turn.tool_calls()
+        ]
+        messages += [turn, Message(role="user", content=results)]
+        reply = await self._check_turn(template, messages)
+        reports = [json.dumps(c.input) for c in reply.tool_calls() if c.name == SUBMIT_FN_NAME]
+        if not any(code in report for report in reports):
+            raise ProviderError(
+                f"{self.model} didn't submit its report with the code from the tool's result: "
+                f"{(reports[0] if reports else reply.text_only())[:200]!r}"
+            )
+        return [turn, reply]
+
+    async def _check_turn(
+        self, template: _ResponsesTemplate, messages: list[Message]
+    ) -> AssistantMessage:
+        """One round-trip turn, assembled as a run assembles it."""
+        turn = AssistantMessage()
+        stream = self.stream(template=template, messages=messages)
+        async with contextlib.aclosing(stream) as events:
+            async for event in events:
+                if isinstance(event, StreamResetEvent):
+                    turn = AssistantMessage()
+                elif isinstance(event, ProviderErrorEvent):
+                    error = AuthError if event.kind == "auth" else ProviderError
+                    raise error(f"check request failed ({event.kind}): {event.message}")
+                elif isinstance(event, MessageStopEvent):
+                    return turn
+                else:
+                    turn.apply(event)
+        raise ProviderError("check request ended without a response")
+
+    def _http(self) -> httpx.AsyncClient:
+        client = super()._http()
+        client.event_hooks = {"response": [self._note_refusal]}
+        return client
+
+    async def _note_refusal(self, resp: httpx.Response) -> None:
+        if resp.status_code != 200 and resp.url.path.endswith("/responses"):
+            self.status = resp.status_code
+            body = (await resp.aread()).decode(errors="replace")
+            self.error = ApiError.from_object(json_or_none(body))
+
+    async def _translate_stream(
+        self, resp: httpx.Response
+    ) -> AsyncGenerator[ProviderEvent | _InbandError]:
+        if resp.headers.get("content-type", "").startswith("application/json"):
+            yield self._unreadable(NOT_A_STREAM)
+            return
+        self._saw_item_done = False
+        async with contextlib.aclosing(super()._translate_stream(resp)) as events:
+            async for event in events:
+                yield event
+
+    def _translate_event(
+        self, etype: str, data: dict[str, Any], state: _StreamState
+    ) -> list[ProviderEvent | _InbandError]:
+        if etype == "response.output_item.done":
+            self._saw_item_done = True
+        elif etype == "response.completed":
+            response = _response_body(data)
+            self.usages += (response.get("usage"),)
+            if response.get("output") and not self._saw_item_done:
+                return [self._unreadable(FINAL_ONLY)]
+        return super()._translate_event(etype, data, state)
+
+    def _unreadable(self, reason: str) -> _InbandError:
+        self.unreadable = reason
+        return _InbandError(Verdict("client_error", "final"), ApiError(message=reason), "error")
+
+
 # ── Helpers ─────────────────────────────────────────────────────────────────
 
 
-def _context_window(model: str, auth: OpenAIAuth) -> int:
-    """``CUSTOM_OPENAI__CONTEXT_WINDOW`` when set, else the table's window for *model*,
-    else the 200k guess on OpenAI's endpoint alone. Elsewhere an unknown model raises
-    ``ValueError``: compaction measured against a guess would start too late."""
-    if auth.context_window is not None:
-        return auth.context_window
+def resolve_context_window(model: str, base_url: str, configured: int | None) -> int:
+    """*configured* (``CUSTOM_OPENAI__CONTEXT_WINDOW``) when set, else the table's window
+    for *model*, else the 200k guess on OpenAI's endpoint alone. Elsewhere an unknown
+    model raises ``ValueError``: compaction measured against a guess would start too late."""
+    if configured is not None:
+        return configured
     if (known := known_context_window(model)) is not None:
         return known
-    if auth.base_url != OPENAI_API_BASE_URL:
+    if base_url != OPENAI_API_BASE_URL:
         msg = (
-            f"No context window is known for {model} at {auth.base_url}: set "
+            f"No context window is known for {model} at {base_url}: set "
             "CUSTOM_OPENAI__CONTEXT_WINDOW to the window the server gives it, in tokens"
         )
         raise ValueError(msg)

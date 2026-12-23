@@ -93,8 +93,8 @@ function rangeLabel(sel) {
 // per bar: htmx swaps and the 30s body refresh both re-run initAllCharts over
 // surviving DOM, so re-adding listeners here would stack them.
 function wireRangeBar(bar, onApply) {
-    if (!bar || bar.dataset.wired === 'true') return;
-    bar.dataset.wired = 'true';
+    if (!bar || bar._wired) return;
+    bar._wired = true;
 
     var pop = bar.dataset.pop && document.getElementById(bar.dataset.pop);
     var form = pop && pop.querySelector('.range-pop-form');
@@ -183,8 +183,8 @@ function wireRangeBar(bar, onApply) {
 function initEquityChart(el) {
     var url = el.getAttribute('data-url');
     if (!url) return;
-    if (el.dataset.chartInit === 'true') return;
-    el.dataset.chartInit = 'true';
+    if (el._chartInit) return;
+    el._chartInit = true;
 
     var bar = el.parentElement && el.parentElement.querySelector('.chart-range');
 
@@ -462,7 +462,7 @@ function wireCompareRange() {
 function initAllCharts(force) {
     if (force) {
         document.querySelectorAll('.chart-container[data-url]').forEach(function(el) {
-            el.dataset.chartInit = 'false';
+            el._chartInit = false;
         });
     }
     document.querySelectorAll('.chart-container[data-url]').forEach(initEquityChart);

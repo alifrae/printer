@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
@@ -541,6 +542,50 @@ def stop_all(
         console.print(
             "[bold green]Stopping all sessions:[/bold green] waiting for cycles to finish"
         )
+
+
+_DRAIN_POLL_SECONDS = 5.0
+# Running from a cycle's start until the session goes to sleep; stopping while a stop
+# waits for the cycle to end.
+_IN_CYCLE = frozenset({SessionStatus.RUNNING, SessionStatus.STOPPING})
+
+
+@ctl_app.command()
+def drain(
+    ctx: typer.Context,
+    timeout: Annotated[
+        int,
+        typer.Option("--timeout", "-t", min=0, max=3600, help="Seconds to wait at most"),
+    ] = 1200,
+) -> None:
+    """Wait for the cycles in flight to finish, so a restart cuts none.
+
+    Exits 0 once no session is in a cycle, or 3 if one still is at --timeout. It holds
+    nothing back: a cycle can still start before the restart.
+    """
+    cfg: CtlConfig = ctx.obj
+    deadline = time.monotonic() + timeout
+    shown: list[str] = []
+    while True:
+        resp = _api_request(cfg, "GET", f"/api/ctl/sessions?limit={_ALL_SESSIONS}")
+        in_cycle = sorted(
+            f"{s['strategy']} ({s['session_id']})"
+            for s in resp.json().get("sessions", [])
+            if s["status"] in _IN_CYCLE
+        )
+        if not in_cycle:
+            console.print("[bold green]Drained:[/bold green] no cycle in flight")
+            return
+        names = _literal(", ".join(in_cycle))
+        in_flight = f"{pluralize(len(in_cycle), 'cycle')} in flight:"
+        if in_cycle != shown:
+            console.print(f"Waiting for {in_flight}", names)
+            shown = in_cycle
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            console.print(f"[red]Timed out[/red] after {timeout}s with {in_flight}", names)
+            raise typer.Exit(3)
+        time.sleep(min(_DRAIN_POLL_SECONDS, remaining))
 
 
 @ctl_app.command()

@@ -116,8 +116,9 @@ async def run_agent(
         Field(
             default=None,
             description="MCP tool names to grant the sub-agent. Default (None) inherits "
-            "the parent script's full toolset. Pass `[]` for pure completion (no tools). "
-            "When a list is provided, names are intersected with the parent's allowed set.",
+            "the parent script's full toolset. Pass `[]` to grant none of Printer's tools "
+            "(the harness's built-in ones stay). A name outside the parent's allowed set "
+            "is an error.",
         ),
     ] = None,
     model: Annotated[
@@ -248,7 +249,7 @@ def _resolve_permitted_tools(
     parent: AgentRunContext,
     tools: list[str] | None,
 ) -> list[str]:
-    """None → inherit; ``[]`` → no tools; list → each must be visible to the parent.
+    """None → inherit; ``[]`` → none; list → each must be visible to the parent.
 
     ``run_agent`` is always stripped (no recursion via the allowlist).
     """

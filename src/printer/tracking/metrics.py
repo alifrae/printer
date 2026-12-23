@@ -236,7 +236,8 @@ def latest_benchmark_run(snapshots: list[PortfolioSnapshot]) -> list[BenchmarkSn
 
     Mid-session symbol changes (rare: a strategy's ``benchmark`` or markets
     changed) are handled by dropping older snapshots that used a different
-    benchmark.
+    benchmark. A capital allocation set or removed ends a run the same way, since
+    the capital base switches between the allocation and equity ex-P&L there.
     Caller decides what minimum length is meaningful.
     """
     annotated = [
@@ -247,10 +248,11 @@ def latest_benchmark_run(snapshots: list[PortfolioSnapshot]) -> list[BenchmarkSn
     if not annotated:
         return []
     annotated.sort(key=lambda b: b.snap.timestamp)
-    latest_symbol = annotated[-1].symbol
+    latest = annotated[-1]
+    allocated = latest.snap.capital_allocation is not None
     contiguous: list[BenchmarkSnapshot] = []
     for b in reversed(annotated):
-        if b.symbol != latest_symbol:
+        if b.symbol != latest.symbol or (b.snap.capital_allocation is not None) != allocated:
             break
         contiguous.append(b)
     contiguous.reverse()
@@ -258,36 +260,39 @@ def latest_benchmark_run(snapshots: list[PortfolioSnapshot]) -> list[BenchmarkSn
 
 
 def benchmark_pnl_curve(run: list[BenchmarkSnapshot]) -> dict[str, Decimal]:
-    """Counterfactual benchmark dollar P&L per snapshot id — same dollars in the benchmark.
+    """Dollar P&L per snapshot id of the session's capital held in the benchmark.
 
-    Each segment's price return is applied to the capital deployed at the start of
-    that segment, so a buy-and-hold of the benchmark mirrors the strategy's actual
-    capital over time (capital adds/withdrawals change the deployed base via
-    ``capital_allocation``). Values are cumulative from zero at the first snapshot;
-    callers rebase as needed. Empty if the run is too short or has no capital.
+    Each segment's price return applies to the holding at the snapshot opening it:
+    the capital base plus this P&L so far, or nothing while that sum is negative.
+    Until the sum first goes negative, the holding is a stake bought with the first
+    capital base, which each later change in the base adds to or sells from at that
+    snapshot's price. With a constant base and no skipped segment, the result is the
+    base times the benchmark's price return over the run, however often the run is
+    sampled. Values are cumulative from zero at the first snapshot; callers rebase
+    as needed. Empty if the run is too short or has no capital.
     """
     if len(run) < 2 or run[0].price <= ZERO:
         return {}
-    held_capital = capital_base(run[0].snap)
-    if held_capital <= ZERO:
+    holding = capital_base(run[0].snap)
+    if holding <= ZERO:
         return {}
 
-    cumulative = ZERO
+    pnl = ZERO
     prev_price = run[0].price
     out: dict[str, Decimal] = {run[0].snap.id: ZERO}
     for b in run[1:]:
         if prev_price > ZERO and _sane_benchmark_segment(prev_price, b.price):
-            cumulative += held_capital * (b.price - prev_price) / prev_price
-        out[b.snap.id] = cumulative
-        held_capital = capital_base(b.snap)
+            pnl += holding * (b.price - prev_price) / prev_price
+        out[b.snap.id] = pnl
+        holding = max(capital_base(b.snap) + pnl, ZERO)
         prev_price = b.price
     return out
 
 
 # An index benchmark doesn't halve or double between snapshots; a segment that
 # says so is a data defect (historically: one-sided quotes halving the stored
-# price), not a return. Skipping it keeps one bad print from permanently
-# shifting the cumulative curve.
+# price), not a return. A skipped segment adds no P&L, so the holding keeps its
+# value across it: its units are restated at the new price, as a split does.
 _SEGMENT_RATIO_MIN = Decimal("0.7")
 _SEGMENT_RATIO_MAX = Decimal("1.4")
 
@@ -303,11 +308,11 @@ def _sane_benchmark_segment(prev_price: Decimal, price: Decimal) -> bool:
 def compute_alpha(snapshots: list[PortfolioSnapshot]) -> AlphaMetrics | None:
     """Strategy return minus benchmark return over the snapshot window.
 
-    Money-weighted: the benchmark leg is a buy-and-hold of the benchmark with the
-    same dollars the strategy actually had deployed at each point in time (see
-    ``benchmark_pnl_curve``), so capital adds/withdrawals weight both legs the same
-    way. Both legs are dollar P&L expressed against the current capital base, which
-    keeps this consistent with the headline P&L and the equity chart's benchmark line.
+    The benchmark leg holds the benchmark with the session's capital, buying each
+    capital add and selling each withdrawal at the snapshot that records it (see
+    ``benchmark_pnl_curve``). Both legs are dollar P&L expressed against the current
+    capital base, which keeps this consistent with the headline P&L and the equity
+    chart's benchmark line.
     """
     run = latest_benchmark_run(snapshots)
     curve = benchmark_pnl_curve(run)

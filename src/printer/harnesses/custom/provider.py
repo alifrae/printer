@@ -46,7 +46,7 @@ def new_cache_key() -> str:
 
 
 class Provider[T: RequestTemplate](abc.ABC):
-    """Abstract LLM provider — streaming, tool-conversion, healthcheck, costing."""
+    """Abstract LLM provider — streaming, tool-conversion, costing."""
 
     harness_type: AgentHarnessType
     model: str
@@ -93,15 +93,6 @@ class Provider[T: RequestTemplate](abc.ABC):
         ``async def`` with ``yield`` statements — the type system treats
         these as compatible, and the generator type is what lets the runner
         ``aclose()`` an abandoned stream on a deadline interrupt.
-        """
-        ...
-
-    @abc.abstractmethod
-    async def healthcheck(self) -> None:
-        """A cheap check that the credentials, the model and its tool calling work.
-
-        Raises ``AuthError`` on credential failure; ``ProviderError`` on any
-        other unexpected response shape.
         """
         ...
 

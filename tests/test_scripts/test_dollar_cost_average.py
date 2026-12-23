@@ -37,7 +37,7 @@ def _mcp(*, last_buy: datetime | None, is_open: bool = True) -> FakeScriptMCP:
         {
             "id": "ord-1",
             "symbol": "SPY",
-            "qty": "0.15",
+            "notional": "100",
             "filled_qty": "0",
             "side": "buy",
             "order_type": "market",

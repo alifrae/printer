@@ -7,7 +7,7 @@
             <h3>Message <span id="msg-dialog-strategy"></span></h3>
         </header>
         <p class="dim" style="margin-top:0">Delivered to the agent at the start of its next cycle.</p>
-        <form id="msg-dialog-form" hx-target="#toast-area" hx-swap="beforeend">
+        <form id="msg-dialog-form" data-live hx-target="#toast-area" hx-swap="beforeend">
             <textarea name="message" rows="3" placeholder="e.g. Scale back position sizing to half positions" required></textarea>
             <footer>
                 <button type="submit">Send</button>

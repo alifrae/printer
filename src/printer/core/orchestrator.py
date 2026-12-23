@@ -545,10 +545,13 @@ async def _strategy_loop(
                 log=log,
             )
 
-            # Persist next wake time on both session and cycle
+            # Persist next wake time on both session and cycle. A setup failure wrote
+            # no row: it sleeps with no wake time, so a restart retries it at once.
             wake_at = datetime.now(UTC) + timedelta(seconds=sleep_seconds)
             if cycle_id:
                 await store.set_next_wake_at(session_id, cycle_id, wake_at)
+            else:
+                await store.mark_session_sleeping(session_id)
 
             # Skip sleep if we've reached our cycle limit
             if max_cycles is not None and attempts >= max_cycles:

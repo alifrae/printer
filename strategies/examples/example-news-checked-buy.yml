@@ -1,0 +1,29 @@
+# Example: a scripted strategy that makes one model call a week. The class keeps
+# the schedule and places the order. Before each weekly buy it fetches the week's
+# news itself and calls run_agent with an empty tool list. It asks the model
+# whether a named event happened and specifies the answer format. A clear yes
+# skips that buy. Otherwise the class buys, even if the call fails or runs late.
+#
+# What it costs: one short model run a week on the default model for the sign-in
+# run_agent uses (see Scripted strategies in docs/writing-strategies.md). By default
+# a scripted session runs no memory update, watcher or review. In a test the run
+# took about 10 seconds. At list prices, the estimated cost was $0.10 on Opus or
+# $0.01 on gpt-6.2-sol. On a subscription, the run counts toward the plan's usage
+# limits. The instance's ops monitor is a separate daily cost;
+# OPS_MONITOR_ENABLED=false in .env turns it off.
+name: example-news-checked-buy
+description: Example — scripted weekly buy of one stock, which a model can veto on the week's news
+markets: [stocks]
+harness: scripted
+script_class: printer.scripted.news_checked_buy:NewsCheckedBuy
+capital_allocation: 5000
+overrides:
+  live:
+    capital_allocation: 1000
+risk:
+  max_order_value: 200
+config:
+  symbol: MSFT
+  amount: 100
+  interval_days: 7
+  skip_if: the company disclosed an accounting restatement, a fraud or regulatory investigation, a bankruptcy filing, a dividend cut, or a cut to its own guidance

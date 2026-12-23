@@ -708,6 +708,7 @@ class StrategyManager:
             session = await self._store.get_session(session_id)
             if session is None:
                 raise CloseNotRecordedError("Session not found", RefusalKind.NOT_FOUND)
+            self._reap_done_tasks()
             # A registered entry is a resume whose loop hasn't reopened the session yet.
             if (
                 session.status != SessionStatus.STOPPED
@@ -740,6 +741,7 @@ class StrategyManager:
         from printer.core.teardown import cancel_session_orders, close_session_positions
 
         session = await self._store.get_session(session_id)
+        self._reap_done_tasks()
         # A registered entry is a resume whose loop hasn't reopened the session yet.
         if (
             session is None

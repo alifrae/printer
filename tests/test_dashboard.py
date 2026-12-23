@@ -31,13 +31,14 @@ from printer.dashboard.routes._data import (
     build_summary,
     home_figures,
 )
-from printer.dashboard.routes.charts import _downsample
+from printer.dashboard.routes.charts import _downsample, _to_chart_points
 from printer.harnesses.claude_agent_sdk import ClaudeAgentSdkHarness, ClaudeCodeLogin
 from printer.support.credentials import Credential, Credentials, CredentialState
 from printer.support.model_config import RoleConfig
 from printer.support.types import AgentHarnessType, AgentRole, MarketType, TradingMode
 from printer.support.utils import generate_id
 from printer.tracking._runs import BudgetMetrics, TokenMetrics
+from printer.tracking.metrics import compute_alpha
 from printer.tracking.models import (
     CycleStatus,
     OperatorOutcome,
@@ -4155,7 +4156,7 @@ class TestEquityAPI:
     async def test_session_equity_benchmark_rebases_on_capital_add(
         self, tracking_store: TrackingStore, make_app: Callable[..., FastAPI]
     ):
-        """After a capital add, benchmark line tracks the new held capital from that point on."""
+        """A capital add buys into the benchmark at its snapshot's price, and the line holds it."""
         sid = await seed_session(tracking_store)
         cid = await seed_cycle(tracking_store, sid)
         # $10k capital, SPY=500.
@@ -4191,7 +4192,7 @@ class TestEquityAPI:
             benchmark_symbol="SPY",
             benchmark_price=Decimal("510"),
         )
-        # Strategy +$200 more; SPY 510→561 (+10%). Bench gain on $20k base = $2,000.
+        # Strategy +$200 more; SPY 510→561 (+10%) on the $20k plus the benchmark's $200.
         await tracking_store.log_portfolio_snapshot(
             cycle_id=cid,
             equity=Decimal("20500"),
@@ -4211,8 +4212,7 @@ class TestEquityAPI:
             assert data[1]["benchmark_pnl"] == 200.0
             # Capital add itself doesn't move the benchmark line.
             assert data[2]["benchmark_pnl"] == 200.0
-            # New segment uses the larger held capital ($20k * 10%).
-            assert data[3]["benchmark_pnl"] == 2200.0
+            assert data[3]["benchmark_pnl"] == 200 + (20000 + 200) * 51 / 510
 
     async def test_session_equity_benchmark_symbol_switch_uses_latest(
         self, tracking_store: TrackingStore, make_app: Callable[..., FastAPI]
@@ -4494,6 +4494,34 @@ class TestDownsample:
         assert len(out) <= 101
         assert out[0].id == "0"
         assert out[-1].id == "999"
+
+    def test_benchmark_line_ends_on_the_alpha_figure(self, monkeypatch: pytest.MonkeyPatch):
+        """A downsampled chart's benchmark line, from a run that starts between the kept
+        points, still spans the run that alpha reads."""
+        monkeypatch.setattr("printer.dashboard.routes.charts._CHART_POINT_TARGET", 4)
+        prices = [None, None, None, "100", "110", "99", "120", "125", "100", "108"]
+        pnls = ["0", "10", "20", "40", "60", "30", "90", "120", "80", "100"]
+        snaps = [
+            PortfolioSnapshot(
+                id=f"s{hour}",
+                timestamp=datetime(2026, 1, 5, tzinfo=UTC) + timedelta(hours=hour),
+                equity=Decimal("10000") + Decimal(pnl),
+                buying_power=Decimal("0"),
+                cash=Decimal("0"),
+                total_pnl=Decimal(pnl),
+                capital_allocation=Decimal("10000"),
+                benchmark_symbol="SPY" if price else None,
+                benchmark_price=Decimal(price) if price else None,
+            )
+            for hour, (price, pnl) in enumerate(zip(prices, pnls, strict=True))
+        ]
+        points = _to_chart_points(snaps, since=None)
+        bench = [p["benchmark_pnl"] for p in points if "benchmark_pnl" in p]
+        alpha = compute_alpha(snaps)
+        assert alpha is not None
+        assert len(points) < len(snaps)
+        assert bench[0] == 40.0
+        assert (bench[-1] - bench[0]) / 10000 == float(alpha.benchmark_return) == 0.08
 
 
 class TestSessionRowsToday:

@@ -12,21 +12,21 @@
     <div class="pnl-cal-switcher chart-range" role="group" aria-label="Scope">
         {% for opt in cal.switcher %}
         <button type="button" class="range-btn{% if opt.active %} active{% endif %}"
-                hx-get="{{ opt.url }}" hx-target="closest .pnl-calendar" hx-swap="outerHTML">{{ opt.label }}</button>
+                hx-get="{{ opt.url }}" data-live hx-target="closest .pnl-calendar" hx-swap="outerHTML">{{ opt.label }}</button>
         {% endfor %}
     </div>
     {% endif %}
     <div class="pnl-cal-header">
         <div class="pnl-cal-nav chart-range" role="group" aria-label="Month">
             {% if cal.prev_url %}
-            <button type="button" class="range-btn" hx-get="{{ cal.prev_url }}"
+            <button type="button" class="range-btn" hx-get="{{ cal.prev_url }}" data-live
                     hx-target="closest .pnl-calendar" hx-swap="outerHTML" aria-label="Previous month">&lsaquo;</button>
             {% else %}
             <button type="button" class="range-btn" disabled aria-label="Previous month">&lsaquo;</button>
             {% endif %}
             <strong class="pnl-cal-month">{{ cal.month_label }}</strong>
             {% if cal.next_url %}
-            <button type="button" class="range-btn" hx-get="{{ cal.next_url }}"
+            <button type="button" class="range-btn" hx-get="{{ cal.next_url }}" data-live
                     hx-target="closest .pnl-calendar" hx-swap="outerHTML" aria-label="Next month">&rsaquo;</button>
             {% else %}
             <button type="button" class="range-btn" disabled aria-label="Next month">&rsaquo;</button>

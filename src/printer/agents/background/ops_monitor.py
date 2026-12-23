@@ -38,7 +38,6 @@ from printer.support.sandbox import TMP_GUIDANCE
 from printer.support.task_registry import BackgroundTaskRegistry
 from printer.support.types import AgentHarnessType, AgentRole, ToolAccess
 from printer.support.utils import DATETIME_FORMAT_FULL, error_text, generate_id, pluralize
-from printer.tracking._ops import OPS_RETENTION_DAYS
 from printer.tracking.models import AgentRunStatus, OperatorOutcome, OpsFindingRow
 from printer.tracking.store import TrackingStore
 
@@ -176,25 +175,27 @@ async def has_reviewable_sessions(store: TrackingStore) -> bool:
 
 # ── User prompt ──────────────────────────────────────────────────────────────
 
+# Open findings, and those raised or triaged within this, reach the prompt. All are kept.
+PRIOR_FINDINGS_WINDOW = timedelta(days=30)
 
 _MAX_RECURRING_GROUPS = 50
 _MAX_PRIOR_FINDINGS = 1000
 _SNIPPET_CHARS = 120
 
 
-def _format_recurring_issues(recent_findings: Sequence[OpsFindingRow]) -> str:
-    """Roll up recent findings into one bullet per (category, strategy_name).
+def _format_recurring_issues(open_findings: Sequence[OpsFindingRow]) -> str:
+    """Roll up open findings into one bullet per (category, strategy_name).
 
-    Relies on ``recent_findings`` arriving newest-first so each group's [0] is
+    Relies on ``open_findings`` arriving newest-first so each group's [0] is
     its latest item and [-1] is its oldest. The two newest snippets render so
     a correction and the claim it corrects are both visible — one snippet let
     a group holding two unrelated findings masquerade as a recurrence.
     """
-    if not recent_findings:
+    if not open_findings:
         return "_No recurring issues from prior reviews._"
 
     groups: dict[tuple[str, str], list[OpsFindingRow]] = defaultdict(list)
-    for f in recent_findings:
+    for f in open_findings:
         key = (f["category"], f.get("strategy_name") or "—")
         groups[key].append(f)
 
@@ -216,7 +217,7 @@ def _format_recurring_issues(recent_findings: Sequence[OpsFindingRow]) -> str:
 def _format_triaged_findings(triaged: Sequence[OpsFindingRow]) -> str:
     """One line per triaged finding, newest first, with the operator's note verbatim.
 
-    Uncapped (retention bounds it) — the oldest dismissals are the ones still
+    Uncapped (the window bounds it) — the oldest dismissals are the ones still
     suppressing. Minute-precision time: a date can't split pre-fix from post-fix.
     """
     if not triaged:
@@ -242,10 +243,10 @@ def _format_triaged_findings(triaged: Sequence[OpsFindingRow]) -> str:
 
 def _format_outcome_summary(findings: Sequence[OpsFindingRow]) -> str:
     if not findings:
-        return "No findings on record from prior reviews."
+        return "No open or recent findings from prior reviews."
     counts: Counter[str] = Counter(f["outcome"] or "open" for f in findings)
     return (
-        f"Operator outcomes on the {pluralize(len(findings), 'finding')} still on record: "
+        f"Operator outcomes on {pluralize(len(findings), 'finding')}: "
         f"{counts[OperatorOutcome.RESOLVED]} resolved, "
         f"{counts[OperatorOutcome.DISMISSED]} dismissed, {counts['open']} open."
     )
@@ -266,9 +267,8 @@ async def _build_user_prompt(
             f"This is the first ops review. Review recent activity (last {hours} hours)."
         )
 
-    # Window = retention, so every outcome the operator recorded reaches the
-    # prompt. The limit is a runaway guard, far above any plausible volume.
-    since = datetime.now(UTC) - timedelta(days=OPS_RETENTION_DAYS)
+    # The limit is a runaway guard, far above any plausible volume.
+    since = datetime.now(UTC) - PRIOR_FINDINGS_WINDOW
     sessions, prior_findings = await asyncio.gather(
         store.list_sessions(limit=50, offset=0),
         store.get_ops_findings(since=since, limit=_MAX_PRIOR_FINDINGS),
@@ -299,7 +299,7 @@ async def _build_user_prompt(
         now=now,
         review_window=review_window,
         sessions_text=sessions_text,
-        window_days=OPS_RETENTION_DAYS,
+        window_days=PRIOR_FINDINGS_WINDOW.days,
         outcome_summary=_format_outcome_summary(prior_findings),
         findings_text=_format_recurring_issues(open_findings),
         triaged_text=_format_triaged_findings(triaged),
@@ -447,14 +447,6 @@ async def maybe_ops_review(
     Tool access is ``READ_ONLY`` when unrestricted (Bash for scripts) or
     ``RESTRICTED`` otherwise (no Bash).
     """
-    # Prune old runs/findings before starting a new review
-    try:
-        deleted = await store.cleanup_old_ops_data()
-        if deleted:
-            log.info("ops_data_cleaned_up", deleted_runs=deleted)
-    except Exception:
-        log.warning("ops_cleanup_failed", exc_info=True)
-
     db_schema = await store.get_schema_summary()
     system_prompt = render_system_prompt(db_schema, confined=settings.agent_sandbox)
 

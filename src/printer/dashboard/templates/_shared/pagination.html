@@ -8,7 +8,7 @@
     <span class="pagination-controls">
         {% if page_info.has_prev %}
         <button class="outline btn-sm"
-                hx-get="{{ hx_url }}&amp;page={{ page_info.page - 1 }}"
+                hx-get="{{ hx_url }}&amp;page={{ page_info.page - 1 }}" data-live
                 hx-target="closest .paginated-table"
                 hx-swap="outerHTML">
             &lsaquo; Prev
@@ -19,7 +19,7 @@
         <span class="dim" style="font-variant-numeric:tabular-nums">{{ page_info.page }}/{{ page_info.total_pages }}</span>
         {% if page_info.has_next %}
         <button class="outline btn-sm"
-                hx-get="{{ hx_url }}&amp;page={{ page_info.page + 1 }}"
+                hx-get="{{ hx_url }}&amp;page={{ page_info.page + 1 }}" data-live
                 hx-target="closest .paginated-table"
                 hx-swap="outerHTML">
             Next &rsaquo;

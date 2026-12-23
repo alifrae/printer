@@ -69,7 +69,7 @@
                 </div>
                 <div class="strategy-card-actions">
                     <button type="button" class="btn-sm outline secondary btn-view-strategy"
-                            onclick="viewStrategy('{{ s.name }}')">View</button>
+                            onclick="viewStrategy('{{ s.name }}')" data-live>View</button>
                     {{ start_form(card) }}
                 </div>
             </div>
@@ -266,19 +266,19 @@
     <div class="section-header">
         <h1>Sessions</h1>
         <div class="action-cell">
-            {% if mode != "demo" %}<button class="outline primary btn-sm" onclick="document.getElementById('strategy-dialog').showModal()">Start Strategy</button>{% endif %}
+            {% if mode != "demo" %}<button class="outline primary btn-sm" onclick="document.getElementById('strategy-dialog').showModal()" data-live>Start Strategy</button>{% endif %}
             <div class="action-menu">
                 <button class="outline secondary btn-sm" aria-haspopup="true" aria-expanded="false"
                         aria-label="More session actions" onclick="toggleMenu(this)">&#8942;</button>
                 <div class="action-menu-items" role="menu">
                     <button role="menuitem" class="negative"
-                            hx-post="/api/sessions/stop-all"
+                            hx-post="/api/sessions/stop-all" data-live
                             hx-target="#toast-area"
                             hx-swap="beforeend"
                             hx-confirm="Each running session finishes its current cycle and stays resumable."
                             data-confirm-title="Stop all sessions?" data-confirm-ok="Stop All">Stop All</button>
                     <button role="menuitem" class="negative"
-                            hx-post="/api/sessions/force-stop-all"
+                            hx-post="/api/sessions/force-stop-all" data-live
                             hx-target="#toast-area"
                             hx-swap="beforeend"
                             hx-confirm="It interrupts every running cycle."

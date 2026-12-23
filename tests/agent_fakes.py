@@ -86,9 +86,6 @@ class ScriptedProvider(Provider[RequestTemplate]):
         for ev in events:
             yield ev
 
-    async def healthcheck(self) -> None:
-        return None
-
     def cost_estimate(self, usage: Usage) -> Decimal:
         return Decimal("0")
 
@@ -349,15 +346,26 @@ class FakeResponsesServer:
     """An OpenAI-compatible endpoint over ``httpx.MockTransport``. ``/models`` lists
     *models* (each with its efforts, or None when unlisted). ``/responses`` streams a
     call to the first function tool offered (named in its namespace when the tools come
-    grouped in one), then, once given that call's output, a reply quoting it;
-    *calls_tools* off answers in text instead. *refuses_reasoning*
-    answers a reasoning field with a 400, as Ollama does for a model that can't reason,
-    and *function_tools_only* a hosted tool, as llama.cpp does."""
+    grouped in one), then, once given that call's output, a ``submit_output`` call quoting
+    it where that tool is offered, else a reply quoting it; *calls_tools* off answers in
+    text instead. *refuses_reasoning* answers a reasoning field with a 400, as Ollama
+    does for a model that can't reason, and *function_tools_only* a hosted tool, as
+    llama.cpp does. *reasoning* streams a reasoning item before each answer to a request
+    asking for reasoning, and every response carries *usage* (none when None).
+    *done_only* streams each item in its output_item.done event alone, and lists them
+    all in response.completed. *answer* sees each request first, and answers it where it
+    returns a response."""
 
     models: dict[str, list[str] | None]
     calls_tools: bool = True
     refuses_reasoning: bool = False
     function_tools_only: bool = False
+    reasoning: bool = False
+    usage: dict[str, Any] | None = field(
+        default_factory=lambda: {"input_tokens": 1, "output_tokens": 1}
+    )
+    done_only: bool = False
+    answer: Callable[[httpx.Request], httpx.Response | None] | None = None
     paths: list[str] = field(default_factory=list)
     bodies: list[dict[str, Any]] = field(default_factory=list)
 
@@ -366,6 +374,8 @@ class FakeResponsesServer:
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.paths.append(request.url.path)
+        if self.answer is not None and (answered := self.answer(request)) is not None:
+            return answered
         if request.url.path.endswith("/models"):
             listed = [
                 {"id": m}
@@ -381,19 +391,53 @@ class FakeResponsesServer:
             return _bad_request(f"{body['model']} does not support thinking")
         if self.function_tools_only and any(t["type"] != "function" for t in tools):
             return _bad_request("only function tools are supported")
+        # (namespace, function) for each function tool offered.
+        functions = [
+            (t["name"] if t["type"] == "namespace" else None, f)
+            for t in tools
+            for f in (t["tools"] if t["type"] == "namespace" else [t])
+            if f["type"] == "function"
+        ]
         outputs = [i["output"] for i in body["input"] if i.get("type") == "function_call_output"]
+        reports = [(ns, f) for ns, f in functions if f["name"] == "submit_output"]
+        if outputs and reports:
+            report = {"output": {"summary": outputs[-1]}}
+            return self._turn(body, _call(*reports[0], "call_2", report))
         if outputs:
-            return _streamed(text(f"Done: {outputs[-1]}"), completed())
-        if self.calls_tools and tools:
-            first = tools[0]
-            call = {"type": "function_call", "call_id": "call_1", "name": first["name"]}
-            if first["type"] == "namespace":
-                call |= {"name": first["tools"][0]["name"], "namespace": first["name"]}
-            arguments = json.dumps({"check": "setup"})
-            return _streamed(
-                item_added(call), item_done(call | {"arguments": arguments}), completed()
-            )
-        return _streamed(text("ok"), completed())
+            return self._turn(body, _message(f"Done: {outputs[-1]}"))
+        if self.calls_tools and functions:
+            return self._turn(body, _call(*functions[0], "call_1", {"check": "setup"}))
+        return self._turn(body, _message("ok"))
+
+    def _turn(self, body: dict[str, Any], item: dict[str, Any]) -> httpx.Response:
+        items = [item]
+        if self.reasoning and "reasoning" in body:
+            items.insert(0, {"type": "reasoning", "summary": [], "encrypted_content": "enc"})
+        if self.done_only:
+            done = [item_done(it, i) for i, it in enumerate(items)]
+            return _streamed(*done, completed(usage=self.usage, output=items))
+        events = [e for i, it in enumerate(items) for e in (item_added(it, i), item_done(it, i))]
+        return _streamed(*events, completed(usage=self.usage))
+
+
+def _call(
+    namespace: str | None, function: dict[str, Any], call_id: str, arguments: dict[str, Any]
+) -> dict[str, Any]:
+    call = {
+        "type": "function_call",
+        "call_id": call_id,
+        "name": function["name"],
+        "arguments": json.dumps(arguments),
+    }
+    return call if namespace is None else call | {"namespace": namespace}
+
+
+def _message(text: str) -> dict[str, Any]:
+    return {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text}],
+    }
 
 
 def _streamed(*events: dict[str, Any]) -> httpx.Response:

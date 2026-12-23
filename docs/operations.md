@@ -144,6 +144,10 @@ The container runs the same on a server. Its dashboard only listens on the serve
 
 Point the CLI at the server with `--prod`. Create `.env.prod` in the directory you run `ctl` from and copy that server's `PRINTER_API_TOKEN` line into the file, or its `PRINTER_PASSWORD` line if it has no token. Keep `.env.prod` only on a machine where no agent runs from source. Anyone who can read it can control that server's dashboard, including starting, stopping and messaging its sessions.
 
+## Updating a running instance
+
+Restarting Printer cuts off any cycle in flight. The session starts a new cycle when Printer's back. Before you restart for an update, run `uv run printer ctl drain` (with your flag) and restart when it prints "Drained". This waits until no session is in a cycle, for up to 20 minutes (`--timeout` takes seconds, up to 3600). If it times out, it names the sessions still in a cycle and exits with code 3. Restarting at that point cuts off their cycles just as it would without the drain. Note that the drain doesn't prevent new cycles from starting. If a cycle starts in the seconds between "Drained" and the restart, the restart still cuts it off.
+
 ## Model sign-ins
 
 Each sign-in is your own account with that provider, used under that provider's terms (see [Configuration](../README.md#configuration) in the README).
@@ -252,7 +256,7 @@ Inside Printer's container, `localhost` refers to the container. Use `http://hos
 
 On Linux, add `extra_hosts: ["host.docker.internal:host-gateway"]` to the service. Ollama only listens on loopback by default, so start it with `OLLAMA_HOST` set to an address the container can reach, such as `0.0.0.0` behind a firewall.
 
-Then run `uv run printer setup` and choose **Check**. It checks each role's model against the server's `/models` list and names any roles still using an OpenAI model. It also asks the agent's model to call a tool and answer using the result. This catches a server or model that doesn't support function calling.
+Then run `uv run printer openai-auth check` (same as **Check** in setup). For each model and effort your roles use, it sends the same requests Printer sends during a run (a tool call, then the final report) and reports whether the server accepted them, whether it returned token usage, and whether Printer knows the model's context window and price. On failure, it shows the server's response, explains in plain English what to change for common errors (e.g., no Responses API or a rejected field), and exits non-zero for scripts.
 
 If you're using anything short of a frontier model, run it on paper (`TRADING_MODE=paper`, the default) with percentage limits such as `RISK__MAX_ORDER_VALUE_PCT` and `RISK__MAX_LOSS_PCT` set until it has a track record. The risk checks limit the size of an order. They can't tell whether it's a good trade.
 

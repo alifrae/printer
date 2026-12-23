@@ -8,6 +8,7 @@
   "example-dollar-cost-average": "dry-run-claude.txt",
   "example-etf-portfolio": "dry-run-claude.txt",
   "example-etf-portfolio-custom-openai": "dry-run-custom-openai.txt",
+  "example-news-checked-buy": "dry-run-claude.txt",
   "example-options-trader": "example-options-trader.txt",
   "example-prediction-trader": "example-prediction-trader.txt",
   "example-stock-trader": "dry-run-claude.txt",

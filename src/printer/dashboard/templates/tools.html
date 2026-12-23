@@ -21,7 +21,7 @@
         {% include "_tools/catalog.html" %}
     </div>
     <div class="tab-panel" id="tpanel-recent">
-        <form method="get" action="/tools" class="filter-bar">
+        <form method="get" action="/tools" class="filter-bar" data-live>
             <input type="hidden" name="tab" value="recent">
             <select name="tool_name" aria-label="Tool name" onchange="this.form.submit()">
                 <option value="" {% if not tool_name_filter %}selected{% endif %}>All tools</option>

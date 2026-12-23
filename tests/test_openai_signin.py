@@ -19,7 +19,6 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from typer.testing import CliRunner
 
 from printer.cli import app
-from printer.config import OPENAI_API_BASE_URL
 from printer.harnesses.custom import openai_signin
 from printer.harnesses.custom.openai_record import (
     PLAN_SCOPE,
@@ -42,7 +41,6 @@ from printer.harnesses.custom.openai_signin import (
     verify_id_token,
     wait_for_callback,
 )
-from tests.agent_fakes import FakeOpenAIAuth, FakeResponsesServer
 
 ISSUER = "https://auth.openai.com"
 NOW = 1_800_000_000.0
@@ -423,160 +421,6 @@ def test_sign_out_runs_without_a_prompt(cli_files: AuthFiles, fake_flow: list[st
 
 
 LOCAL = "http://127.0.0.1:11434/v1"
-
-
-@pytest.fixture
-def server(monkeypatch: pytest.MonkeyPatch) -> FakeResponsesServer:
-    """The endpoint every provider the setup check builds talks to."""
-    from printer.harnesses.custom.openai_provider import OpenAIResponsesProvider
-
-    fake = FakeResponsesServer(models={})
-
-    def http(provider: OpenAIResponsesProvider) -> httpx.AsyncClient:
-        provider._client = provider._client or fake.client()
-        return provider._client
-
-    monkeypatch.setattr(OpenAIResponsesProvider, "_http", http)
-    return fake
-
-
-async def test_setup_check_lists_the_configured_models(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], server: FakeResponsesServer
-) -> None:
-    """MODELS__* overrides are what's checked; a role moved to another harness, ops left
-    on its own and a screen following the dreamer off custom_openai aren't."""
-    from printer import cli_openai
-    from printer.config import Settings
-    from printer.support.model_config import RoleConfig, RoleDefaults
-    from printer.support.types import AgentHarnessType
-
-    server.models = {"gpt-test": ["low", "max"], "gpt-6.2-sol": None, "gpt-6-luna": None}
-    monkeypatch.setattr(
-        "printer.harnesses.custom.openai_auth.load_openai_auth",
-        lambda _settings: FakeOpenAIAuth(base_url=OPENAI_API_BASE_URL),
-    )
-    models = RoleDefaults(
-        # The agent runs on its strategy's harness whatever the global override says.
-        agent=RoleConfig(
-            harness=AgentHarnessType.CLAUDE_AGENT_SDK, model="gpt-test", effort="ultra"
-        ),
-        watcher=RoleConfig(model="gpt-test", effort="medium"),
-        light=RoleConfig(harness=AgentHarnessType.CLAUDE_AGENT_SDK),
-        dreamer=RoleConfig(harness=AgentHarnessType.CLAUDE_AGENT_SDK),
-    )
-    await cli_openai._check(Settings(models=models))
-    shown = " ".join(capsys.readouterr().err.split())
-    assert "gpt-test at ultra (agent): listed" in shown
-    assert "gpt-test at medium (watcher): doesn't offer effort medium (it lists low, max)" in shown
-    for absent in ("claude", "light", "dreamer", "screen", "ops"):
-        assert absent not in shown
-    # OpenAI's own endpoint: no word about its own default models.
-    assert "Still on OpenAI's default models" not in shown
-    # The round trip passed, but roles' models aren't offered: the ending says so.
-    assert "gpt-test called a tool and answered from its result" in shown
-    assert "✓ gpt-test called" not in shown
-    assert shown.endswith("✕ Check failed: 2 roles on a model or effort the endpoint doesn't offer")
-    assert server.bodies[0]["model"] == "gpt-test"
-
-
-def _local_endpoint(monkeypatch: pytest.MonkeyPatch, **extra: str) -> None:
-    env = {
-        "CUSTOM_OPENAI__AUTH_MODE": "api_key",
-        "CUSTOM_OPENAI__BASE_URL": LOCAL,
-        "CUSTOM_OPENAI__API_KEY": "placeholder",
-        "MODELS__AGENT__MODEL": "qwen3:32b",
-        "MODELS__AGENT__EFFORT": "none",
-    } | extra
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-
-
-async def test_setup_check_runs_a_local_model_and_names_the_roles_left_on_openai(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], server: FakeResponsesServer
-) -> None:
-    """A server that refuses reasoning and hosted tools, as Ollama and llama.cpp do,
-    passes at effort none with web search left at its default."""
-    from printer import cli_openai
-    from printer.config import Settings
-
-    _local_endpoint(
-        monkeypatch,
-        CUSTOM_OPENAI__CONTEXT_WINDOW="32768",
-        MODELS__WATCHER__MODEL="qwen3:8b",
-        MODELS__WATCHER__EFFORT="none",
-    )
-    server.models = {"qwen3:32b": None, "qwen3:8b": None}
-    server.refuses_reasoning = server.function_tools_only = True
-    await cli_openai._check(Settings(_env_file=None))  # type: ignore[call-arg]
-    shown = " ".join(capsys.readouterr().err.split())
-    assert "qwen3:32b at none (agent): listed" in shown
-    assert "qwen3:8b at none (watcher): listed" in shown
-    # The ops monitor too: with no Claude sign-in it runs on custom_openai.
-    stale = "advisor, dreamer, light, ops, optimizer, screen, summarize, webprobe"
-    assert f"Still on OpenAI's default models, which {LOCAL} doesn't list: {stale}." in shown
-    assert "Set CUSTOM_OPENAI__MODEL and CUSTOM_OPENAI__EFFORT for every custom_openai" in shown
-    assert "qwen3:32b called a tool and answered from its result" in shown
-    assert shown.endswith("✕ Check failed: 8 roles on a model or effort the endpoint doesn't offer")
-    assert [t["type"] for t in server.bodies[0]["tools"]] == ["function"]
-
-
-@pytest.mark.parametrize(
-    ("claude", "roles"),
-    [
-        # The ops monitor runs on Claude while Claude is signed in, and on custom_openai
-        # otherwise.
-        (
-            True,
-            "advisor, agent, dreamer, light, optimizer, screen, summarize, watcher, webprobe",
-        ),
-        (
-            False,
-            "advisor, agent, dreamer, light, ops, optimizer, screen, summarize, watcher, webprobe",
-        ),
-    ],
-    ids=["claude-signed-in", "custom-openai-only"],
-)
-async def test_setup_check_runs_every_role_on_the_one_custom_openai_model(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    server: FakeResponsesServer,
-    claude: bool,
-    roles: str,
-) -> None:
-    from printer import cli_openai
-    from printer.config import Settings
-
-    _local_endpoint(
-        monkeypatch,
-        CUSTOM_OPENAI__CONTEXT_WINDOW="32768",
-        CUSTOM_OPENAI__MODEL="qwen3:32b",
-        CUSTOM_OPENAI__EFFORT="none",
-    )
-    if claude:
-        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-test")
-    for name in ("MODELS__AGENT__MODEL", "MODELS__AGENT__EFFORT"):
-        monkeypatch.delenv(name)
-    server.models = {"qwen3:32b": None}
-    server.refuses_reasoning = True
-    await cli_openai._check(Settings(_env_file=None))  # type: ignore[call-arg]
-    shown = " ".join(capsys.readouterr().err.split())
-    assert f"qwen3:32b at none ({roles}): listed" in shown
-    assert "Still on OpenAI's default models" not in shown
-    assert shown.endswith("✓ qwen3:32b called a tool and answered from its result")
-
-
-async def test_setup_check_names_the_context_window_setting(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], server: FakeResponsesServer
-) -> None:
-    from printer import cli_openai
-    from printer.config import Settings
-
-    _local_endpoint(monkeypatch)
-    await cli_openai._check(Settings(_env_file=None))  # type: ignore[call-arg]
-    shown = " ".join(capsys.readouterr().err.split())
-    assert f"Check failed: No context window is known for qwen3:32b at {LOCAL}" in shown
-    assert "CUSTOM_OPENAI__CONTEXT_WINDOW" in shown
-    assert server.paths == []
 
 
 @pytest.mark.parametrize(

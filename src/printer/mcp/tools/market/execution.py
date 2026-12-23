@@ -649,8 +649,8 @@ async def place_order_impl(
         # the broker still receives the exact dollar amount. Risk sees the
         # notional exactly (qty * price == notional by construction) and fails
         # closed without a live price. The order row persists the synthetic qty
-        # so pending accounting has a real quantity; the broker's reported
-        # status stays authoritative when actual fills deviate slightly.
+        # until the fill sizes it, so pending accounting has a real quantity; the
+        # broker's reported status stays authoritative when actual fills deviate.
         if order_req.notional is not None:
             if price is None:
                 raise ToolError(
@@ -895,14 +895,15 @@ async def place_spread_impl(
             _alert_unrecorded(state, order.id, "spread order", "the broker returned no legs")
             return order
 
-        # Legs always populate symbol/side (only mleg parents are nullable).
-        checked_legs: list[tuple[Order, str, OrderSide]] = []
+        # Legs always have symbol, side and qty (an mleg parent lacks the first two,
+        # a notional order the qty).
+        checked_legs: list[tuple[Order, str, OrderSide, Decimal]] = []
         for leg in order.legs:
-            if leg.symbol is None or leg.side is None:
-                raise RuntimeError("Spread leg missing symbol/side")
-            checked_legs.append((leg, leg.symbol, leg.side))
+            if leg.symbol is None or leg.side is None or leg.qty is None:
+                raise RuntimeError("Spread leg missing symbol/side/qty")
+            checked_legs.append((leg, leg.symbol, leg.side, leg.qty))
         risk_prices = spread_leg_risk_prices(
-            [(leg.qty, side) for leg, _, side in checked_legs], compute_spread_max_loss(order_req)
+            [(qty, side) for _, _, side, qty in checked_legs], compute_spread_max_loss(order_req)
         )
         await asyncio.gather(
             *[
@@ -915,7 +916,7 @@ async def place_spread_impl(
                     strategy=strategy,
                     symbol=symbol,
                     side=side,
-                    qty=leg.qty,
+                    qty=qty,
                     order_type=leg.order_type,
                     order_class=OrderClass.MLEG,
                     spread_group_id=order.id,
@@ -923,7 +924,9 @@ async def place_spread_impl(
                     invalidation=invalidation,
                     risk_price=risk_price,
                 )
-                for (leg, symbol, side), risk_price in zip(checked_legs, risk_prices, strict=True)
+                for (leg, symbol, side, qty), risk_price in zip(
+                    checked_legs, risk_prices, strict=True
+                )
             ]
         )
 

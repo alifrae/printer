@@ -250,7 +250,8 @@ async def test_empty_tool_list_grants_no_tools(
     tools: list[str],
     output_schema: dict[str, Any] | None,
 ) -> None:
-    """An empty grant is pure completion — it must not fall open to every tool.
+    """An empty grant gives the child none of the script's tools — it must not fall
+    open to every tool.
 
     ``submit_output`` stays callable when an output schema needs it.
     """

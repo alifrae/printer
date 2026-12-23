@@ -49,6 +49,7 @@ from printer.support.retry import BrokerAPIError
 from printer.support.types import TradingMode
 from printer.tracking._sessions import ReapResult
 from printer.tracking.models import Session, SessionStatus
+from printer.tracking.store import TrackingStore
 from printer.trading.prediction import Balance
 from tests.helpers import kalshi_test_pem, loopback_socket, mock_alpaca_client
 
@@ -513,7 +514,6 @@ class TestTradingModeGuard:
     def test_a_demo_database_starts_in_no_mode(self, server_db: Path, mode: TradingMode) -> None:
         """The demo's synthetic sessions belong to no broker account: a real start on
         its database is refused before the server runs, in either mode."""
-        from printer.tracking.store import TrackingStore
 
         async def mark_demo() -> None:
             async with await TrackingStore.create(server_db) as store:
@@ -2481,6 +2481,122 @@ class TestCtlStop:
 
         assert result.exit_code == 0
         assert "Force stopped" in result.output
+
+
+class _Clock:
+    """Stands in for the time module: a sleep moves the clock instead of waiting."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def _named(strategy: str, sid: str, status: SessionStatus) -> dict[str, Any]:
+    return {**_served(status, sid), "strategy": strategy}
+
+
+_ALPHA, _BETA = "0123456789ab", "ba9876543210"
+
+
+class TestCtlDrain:
+    @staticmethod
+    def _drain(
+        polls: Sequence[list[dict[str, Any]] | Exception], *args: str
+    ) -> tuple[Result, Mock, _Clock]:
+        """Run `ctl drain` against a server that answers each poll with the next of *polls*."""
+        clock = _Clock()
+        answers = [
+            p if isinstance(p, Exception) else _mock_response(json_data={"sessions": p})
+            for p in polls
+        ]
+        with (
+            patch("printer.cli_ctl.httpx.request", side_effect=answers) as request,
+            patch("printer.cli_ctl.time", clock),
+            patch("printer.cli_ctl.console._width", 200),
+        ):
+            result = runner.invoke(app, ["ctl", "drain", *args])
+        return result, request, clock
+
+    def test_an_idle_instance_drains_at_once(self) -> None:
+        idle = [_named("alpha", _ALPHA, SessionStatus.SLEEPING)]
+        result, request, clock = self._drain([idle])
+
+        assert result.exit_code == 0, result.output
+        assert result.output.splitlines() == ["Drained: no cycle in flight"]
+        assert request.call_args.args[1].endswith(f"/api/ctl/sessions?limit={_ALL_SESSIONS}")
+        assert request.call_count == 1 and clock.sleeps == []
+
+    def test_waits_for_each_cycle_polling_every_5s(self) -> None:
+        both = [
+            _named("alpha", _ALPHA, SessionStatus.RUNNING),
+            _named("beta", _BETA, SessionStatus.RUNNING),
+        ]
+        beta_only = [
+            _named("alpha", _ALPHA, SessionStatus.SLEEPING),
+            _named("beta", _BETA, SessionStatus.RUNNING),
+        ]
+        idle = [
+            _named("alpha", _ALPHA, SessionStatus.SLEEPING),
+            _named("beta", _BETA, SessionStatus.STOPPED),
+        ]
+        result, _, clock = self._drain([both, both, beta_only, idle])
+
+        assert result.exit_code == 0, result.output
+        assert result.output.splitlines() == [
+            f"Waiting for 2 cycles in flight: alpha ({_ALPHA}), beta ({_BETA})",
+            f"Waiting for 1 cycle in flight: beta ({_BETA})",
+            "Drained: no cycle in flight",
+        ]
+        assert clock.sleeps == [5.0, 5.0, 5.0]
+
+    def test_a_stopping_session_is_in_a_cycle(self) -> None:
+        """A graceful stop lets the cycle in flight finish."""
+        stopping = [_named("alpha", _ALPHA, SessionStatus.STOPPING)]
+        stopped = [_named("alpha", _ALPHA, SessionStatus.STOPPED)]
+        result, _, clock = self._drain([stopping, stopped])
+
+        assert result.exit_code == 0, result.output
+        assert f"Waiting for 1 cycle in flight: alpha ({_ALPHA})" in result.output
+        assert clock.sleeps == [5.0]
+
+    def test_a_cycle_still_running_at_the_timeout_exits_3_naming_it(self) -> None:
+        running = [_named("alpha", _ALPHA, SessionStatus.RUNNING)]
+        result, request, clock = self._drain([running] * 4, "--timeout", "12")
+
+        assert result.exit_code == 3, result.output
+        assert result.output.splitlines()[-1] == (
+            f"Timed out after 12s with 1 cycle in flight: alpha ({_ALPHA})"
+        )
+        # The last poll lands on the deadline.
+        assert clock.sleeps == [5.0, 5.0, 2.0] and request.call_count == 4
+
+    def test_timeout_0_checks_once(self) -> None:
+        running = [_named("alpha", _ALPHA, SessionStatus.RUNNING)]
+        result, request, clock = self._drain([running], "--timeout", "0")
+
+        assert result.exit_code == 3, result.output
+        assert request.call_count == 1 and clock.sleeps == []
+
+    def test_a_server_gone_mid_wait_exits_1(self) -> None:
+        running = [_named("alpha", _ALPHA, SessionStatus.RUNNING)]
+        result, _, _ = self._drain([running, httpx.ConnectError("refused")])
+
+        assert result.exit_code == 1
+        assert "Cannot connect" in result.output
+
+    def test_a_timeout_past_an_hour_is_refused(self) -> None:
+        result, request, _ = self._drain([], "--timeout", "3601")
+
+        assert result.exit_code == 2
+        assert "3601 is not in the range 0<=x<=3600" in result.output
+        request.assert_not_called()
 
 
 _OLD = {

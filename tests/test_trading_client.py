@@ -173,10 +173,10 @@ class TestConvertOrder:
         assert order.filled_avg_price is None
 
     def test_notional_order_null_qty(self) -> None:
-        # Notional (dollar-based) orders report qty=null until filled; an
+        # A dollar-amount order reports qty=null and its notional; an
         # externally-placed one shouldn't crash the shared-account order parse.
-        order = parse_order(_mock_order_data(qty=None))
-        assert order.qty == Decimal("0")
+        order = parse_order(_mock_order_data(qty=None, notional="250"))
+        assert (order.qty, order.notional) == (None, Decimal("250"))
 
     def test_limit_order_with_prices(self) -> None:
         order = parse_order(_mock_order_data(type="limit", limit_price="155.50"))

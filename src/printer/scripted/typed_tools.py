@@ -3906,7 +3906,7 @@ class TypedTools:
         Parameters:
             prompt: The task for the sub-agent. Be specific — what to research, estimate, summarize, or extract. (max_length=20000)
             system_prompt: Optional system instructions for the sub-agent (style, format, constraints). (max_length=10000)
-            tools: MCP tool names to grant the sub-agent. Default (None) inherits the parent script's full toolset. Pass `[]` for pure completion (no tools). When a list is provided, names are intersected with the parent's allowed set.
+            tools: MCP tool names to grant the sub-agent. Default (None) inherits the parent script's full toolset. Pass `[]` to grant none of Printer's tools (the harness's built-in ones stay). A name outside the parent's allowed set is an error.
             model: Override the default sub-agent model. None uses the agent-role default for the chosen harness.
             timeout_seconds: Per-call timeout for the sub-agent. (>0, <=600.0)
             output_schema: JSON Schema (top-level type=object) the sub-agent must conform to. When set, the validated payload is returned in RunAgentResult.structured.

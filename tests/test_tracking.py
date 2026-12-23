@@ -53,7 +53,6 @@ from tests.helpers import (
     seed_dream,
     seed_feedback,
     seed_light_dream_entry,
-    seed_ops_run,
     seed_position,
     seed_report_cycle,
     seed_session,
@@ -3329,7 +3328,7 @@ class TestRunCascade:
     """Deleting runs takes every row keyed to them. The run-keyed columns come
     from the live schema by name (extension tables through their view onto
     agent_runs), so a new one must be classified before it can be left
-    behind, as tool_calls once were by ops cleanup and session delete."""
+    behind, as tool_calls once were."""
 
     async def test_every_run_keyed_column_is_a_child_or_a_link(
         self, tracking_store: TrackingStore
@@ -3337,31 +3336,6 @@ class TestRunCascade:
         children = set(RUN_CHILD_COLUMNS)
         assert not children & RUN_LINK_COLUMNS
         assert await _run_keyed_columns(tracking_store) == children | RUN_LINK_COLUMNS
-
-    async def _assert_cascades(
-        self, store: TrackingStore, run_id: str, delete: Callable[[], Awaitable[object]]
-    ) -> None:
-        children = sorted(await _run_keyed_columns(store) - RUN_LINK_COLUMNS)
-        for table, column in children:
-            await _seed_row(store, table, column, run_id)
-
-        await delete()
-
-        left = [
-            (table, column)
-            for table, column in children
-            if await store._count(f"SELECT COUNT(*) FROM {table} WHERE {column} = ?", (run_id,))
-        ]
-        assert left == []
-
-    async def test_ops_cleanup_deletes_every_row_of_an_old_run(
-        self, tracking_store: TrackingStore
-    ) -> None:
-        await seed_ops_run(tracking_store, "old-run", datetime(2026, 2, 1, tzinfo=UTC))
-        await tracking_store._conn.execute(
-            "UPDATE agent_runs SET created_at = '2026-02-01T00:00:00' WHERE id = 'old-run'"
-        )
-        await self._assert_cascades(tracking_store, "old-run", tracking_store.cleanup_old_ops_data)
 
     async def test_session_delete_deletes_every_row_of_its_runs(
         self, tracking_store: TrackingStore
@@ -3371,7 +3345,20 @@ class TestRunCascade:
         cid = await seed_cycle(tracking_store, sid)
         await tracking_store.complete_cycle(cid, CycleStatus.COMPLETED)
         await tracking_store.complete_session(sid, SessionStatus.STOPPED)
-        await self._assert_cascades(tracking_store, cid, lambda: tracking_store.delete_session(sid))
+        children = sorted(await _run_keyed_columns(tracking_store) - RUN_LINK_COLUMNS)
+        for table, column in children:
+            await _seed_row(tracking_store, table, column, cid)
+
+        await tracking_store.delete_session(sid)
+
+        left = [
+            (table, column)
+            for table, column in children
+            if await tracking_store._count(
+                f"SELECT COUNT(*) FROM {table} WHERE {column} = ?", (cid,)
+            )
+        ]
+        assert left == []
 
 
 class TestSessionCascade:

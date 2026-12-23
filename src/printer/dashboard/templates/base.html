@@ -27,6 +27,11 @@
     </script>
 </head>
 <body hx-indicator="#global-indicator" hx-ext="morph">
+    {# data-live marks what needs this server once the page has loaded: each control
+       that changes something or asks the server for another view (actions, filters,
+       pagers, month arrows, Refresh), and the update stamp and the script that
+       polls, which mean nothing without it. What a page loads by itself carries
+       none. tests/test_dashboard_live_controls.py holds each kind of page to it. #}
     <div id="global-indicator" class="htmx-indicator">
         <div class="loading-bar"></div>
     </div>
@@ -53,12 +58,12 @@
             <li><a href="/logs" {% if nav_path.startswith('/logs') %}aria-current="page"{% endif %}>Logs</a></li>
         </ul>
         <ul class="nav-actions">
-            <li><small class="dim" id="last-update"></small></li>
-            <li><button class="outline secondary refresh-btn" onclick="htmx.trigger(document.body,'refresh')">Refresh</button></li>
+            <li data-live><small class="dim" id="last-update"></small></li>
+            <li><button class="outline secondary refresh-btn" onclick="htmx.trigger(document.body,'refresh')" data-live>Refresh</button></li>
             {% if has_password %}
             <li>
                 <button class="outline secondary refresh-btn"
-                        hx-post="/logout" hx-swap="none">Logout</button>
+                        hx-post="/logout" hx-swap="none" data-live>Logout</button>
             </li>
             {% endif %}
         </ul>
@@ -154,8 +159,8 @@
 
         // Pause auto-scroll when user scrolls up in agent output
         function attachScrollPause(el) {
-            if (el.dataset.scrollBound) return;
-            el.dataset.scrollBound = 'true';
+            if (el._scrollBound) return;
+            el._scrollBound = true;
             var ticking = false;
             el.addEventListener('scroll', function() {
                 if (el._isAutoScrolling) return;
@@ -415,15 +420,18 @@
             };
         });
         // A <details data-phone-closed> starts open on a laptop, closed on a phone,
-        // set once per node; the viewer's own toggles stick after that.
+        // set once per node, whether the page or a swap brought it; the viewer's
+        // own toggles stick after that.
         var _phone = window.matchMedia('(max-width: 600px)');
-        document.body.addEventListener('htmx:afterSwap', function(evt) {
-            evt.target.querySelectorAll('details[data-phone-closed]').forEach(function(d) {
+        function foldForPhone(root) {
+            root.querySelectorAll('details[data-phone-closed]').forEach(function(d) {
                 if (d._arrived) return;
                 d._arrived = true;
                 d.open = !_phone.matches;
             });
-        });
+        }
+        document.addEventListener('DOMContentLoaded', function() { foldForPhone(document); });
+        document.body.addEventListener('htmx:afterSwap', function(evt) { foldForPhone(evt.target); });
 
         // Action overflow menus (kebab dropdown)
         function closeAllMenus(except) {
@@ -528,6 +536,16 @@
             document.body.addEventListener('htmx:load', function() { showTab(_hashTab); }, { once: true });
         }
 
+        // Surface a stalled live stream. EventSource auto-reconnects on transient
+        // drops; htmx:sseError fires when a connection errors, so mark the region
+        // as reconnecting (the htmx:sseMessage handler clears it on recovery).
+        document.body.addEventListener('htmx:sseError', function(evt) {
+            var elt = evt.detail.elt;
+            var output = elt && elt.querySelector && elt.querySelector('.agent-output');
+            if (output) output.classList.add('stream-stalled');
+        });
+    </script>
+    <script data-live>
         // Auto-refresh every 30 seconds (skip when tab is hidden)
         function refreshIfVisible() {
             if (!document.hidden) htmx.trigger(document.body, 'refresh');
@@ -541,15 +559,6 @@
         // (stale stamp, flagged chart caption), so it catches up without a tap.
         window.addEventListener('online', function() {
             if (!document.getElementById('stale-note').hidden) refreshIfVisible();
-        });
-
-        // Surface a stalled live stream. EventSource auto-reconnects on transient
-        // drops; htmx:sseError fires when a connection errors, so mark the region
-        // as reconnecting (the htmx:sseMessage handler clears it on recovery).
-        document.body.addEventListener('htmx:sseError', function(evt) {
-            var elt = evt.detail.elt;
-            var output = elt && elt.querySelector && elt.querySelector('.agent-output');
-            if (output) output.classList.add('stream-stalled');
         });
     </script>
 </body>

@@ -1,0 +1,67 @@
+name: Demo site
+
+# Run by hand from main: it rebuilds the demo dashboard's static snapshot on GitHub Pages.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+# One deployment at a time; a newer run waits rather than cutting one off.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Only Naton1/printer publishes the site.
+    if: github.repository == 'Naton1/printer'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.15"
+          enable-cache: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      # The folder is named for the path Pages serves the site under, which --check
+      # serves it under too. The runner's Chrome renders the pages.
+      - name: Build the snapshot from the demo and check it
+        run: |
+          uv run printer demo --port 8080 --dir "$RUNNER_TEMP/demo" > "$RUNNER_TEMP/demo.log" 2>&1 &
+          demo=$!
+          trap 'kill "$demo" || true' EXIT
+          for _ in $(seq 60); do curl -fso /dev/null http://127.0.0.1:8080/ && break; sleep 1; done
+          curl -fso /dev/null http://127.0.0.1:8080/ || { cat "$RUNNER_TEMP/demo.log"; exit 1; }
+          uv run s demo_snapshot "$RUNNER_TEMP/site/printer" --from http://127.0.0.1:8080 --check
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ${{ runner.temp }}/site/printer
+
+  deploy:
+    needs: build
+    if: github.repository == 'Naton1/printer'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

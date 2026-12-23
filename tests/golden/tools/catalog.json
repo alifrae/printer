@@ -2742,7 +2742,7 @@
             }
           ],
           "default": null,
-          "description": "MCP tool names to grant the sub-agent. Default (None) inherits the parent script's full toolset. Pass `[]` for pure completion (no tools). When a list is provided, names are intersected with the parent's allowed set."
+          "description": "MCP tool names to grant the sub-agent. Default (None) inherits the parent script's full toolset. Pass `[]` to grant none of Printer's tools (the harness's built-in ones stay). A name outside the parent's allowed set is an error."
         }
       },
       "required": [

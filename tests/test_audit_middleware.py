@@ -8,6 +8,7 @@ error handling sit between the call and the row.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -33,6 +34,7 @@ from printer.mcp.errors import RefusedToolError
 from printer.mcp.middleware.audit import AuditMiddleware, invalid_arguments_text
 from printer.mcp.run_context import RunContextRegistry, ToolBudget
 from printer.mcp.tools.market.execution import RISK_REJECTION_AUDIT_TOOL
+from printer.mcp.tools.notes import note_not_found_message
 from printer.support.types import AgentRole
 from printer.tracking.models import ToolCallRecord
 from printer.tracking.store import TrackingStore
@@ -269,14 +271,45 @@ async def test_refused_call_writes_exactly_one_refused_row(
     assert [(r.tool_name, r.refused, r.error) for r in rows] == [("get_notes", True, _text(result))]
 
 
-async def test_benign_error_marked_benign() -> None:
-    async with _serve() as server:
-        token = server.register()
-        result = await server.call(token, "get_stock_position", {"symbol": "PYPL"})
-        [row] = await server.rows()
+class _Records(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
 
-    assert _text(result) == "No position in PYPL"
-    assert (row.error, row.benign, row.refused) == ("No position in PYPL", True, False)
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "message"),
+    [
+        ("get_stock_position", {"symbol": "PYPL"}, "No position in PYPL"),
+        # A script's first load_state, before it has saved any state.
+        ("get_note", {"key": "__script:last_buy"}, note_not_found_message("__script:last_buy")),
+    ],
+)
+async def test_benign_error_marked_benign_and_logged_as_info(
+    tool: str, arguments: dict[str, Any], message: str
+) -> None:
+    # fastmcp's own logger doesn't propagate to the root.
+    fastmcp_log, records = logging.getLogger("fastmcp"), _Records()
+    fastmcp_log.addHandler(records)
+    try:
+        async with _serve() as server:
+            token = server.register()
+            with structlog.testing.capture_logs() as logs:
+                result = await server.call(token, tool, arguments)
+            [row] = await server.rows()
+    finally:
+        fastmcp_log.removeHandler(records)
+
+    assert result.is_error
+    assert _text(result) == message
+    assert (row.error, row.benign, row.refused) == (message, True, False)
+    assert not row.is_failure
+    [line] = _tool_call_logs(logs)
+    assert line["log_level"] == "info"
+    assert [r.getMessage() for r in records.records if r.levelno >= logging.WARNING] == []
 
 
 # ── log lines for failures ───────────────────────────────────────────────────

@@ -8,6 +8,7 @@
   "example-dollar-cost-average": "dry-run-claude.json",
   "example-etf-portfolio": "dry-run-claude.json",
   "example-etf-portfolio-custom-openai": "dry-run-claude.json",
+  "example-news-checked-buy": "dry-run-claude.json",
   "example-options-trader": "dry-run-claude.json",
   "example-prediction-trader": "dry-run-claude-kalshi.json",
   "example-stock-trader": "dry-run-claude.json",

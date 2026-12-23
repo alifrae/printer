@@ -9,7 +9,7 @@
 {% if status_raw in ('running', 'sleeping') %}
 <div class="action-cell">
 <button class="outline negative btn-sm"
-        hx-post="/api/sessions/{{ sid }}/stop"
+        hx-post="/api/sessions/{{ sid }}/stop" data-live
         hx-target="#toast-area"
         hx-swap="beforeend"
         hx-confirm="It finishes the current cycle and stays resumable."
@@ -20,17 +20,17 @@
     <div class="action-menu-items" role="menu">
         {% if status_raw == 'sleeping' %}
         <button role="menuitem"
-                hx-post="/api/sessions/{{ sid }}/wake"
+                hx-post="/api/sessions/{{ sid }}/wake" data-live
                 hx-target="#toast-area"
                 hx-swap="beforeend">Wake</button>
         {% endif %}
-        <button role="menuitem" onclick="openMsgDialog('{{ sid }}', '{{ strategy }}')">Message</button>
+        <button role="menuitem" onclick="openMsgDialog('{{ sid }}', '{{ strategy }}')" data-live>Message</button>
     </div>
 </div>
 </div>
 {% elif status_raw == 'stopping' %}
 <button class="outline negative btn-sm"
-        hx-post="/api/sessions/{{ sid }}/force-stop"
+        hx-post="/api/sessions/{{ sid }}/force-stop" data-live
         hx-target="#toast-area"
         hx-swap="beforeend"
         hx-confirm="It interrupts the running cycle."
@@ -38,7 +38,7 @@
 {% elif status_raw == 'stopped' %}
 <div class="action-cell">
 <button class="outline {{ resume_class }} btn-sm"
-        hx-post="/api/sessions/{{ sid }}/resume"
+        hx-post="/api/sessions/{{ sid }}/resume" data-live
         hx-target="#toast-area"
         hx-swap="beforeend"
         {%- if resume_confirm %}
@@ -49,10 +49,10 @@
     <button class="outline secondary btn-sm" aria-haspopup="true" aria-expanded="false"
             aria-label="More actions for {{ strategy }}" onclick="toggleMenu(this)">&#8942;</button>
     <div class="action-menu-items" role="menu">
-        <button role="menuitem" onclick="openMsgDialog('{{ sid }}', '{{ strategy }}')">Message</button>
+        <button role="menuitem" onclick="openMsgDialog('{{ sid }}', '{{ strategy }}')" data-live>Message</button>
         {% if (positions and positions > 0) or (open_orders and open_orders > 0) %}
         <button role="menuitem" class="negative"
-                hx-post="/api/sessions/{{ sid }}/liquidate"
+                hx-post="/api/sessions/{{ sid }}/liquidate" data-live
                 hx-target="#toast-area"
                 hx-swap="beforeend"
                 hx-confirm="{% if positions %}Cancels its resting orders and sends closing orders for its {{ positions }} open position{{ 's' if positions != 1 }}; closes may fill late or only in part.{% else %}Cancels its resting orders.{% endif %} The session stays stopped and resumable."
@@ -60,7 +60,7 @@
         {% endif %}
         {%- set closes %}its {{ positions }} open position{{ 's' if positions != 1 }}{% endset %}
         <button role="menuitem" class="negative"
-                hx-delete="/api/sessions/{{ sid }}"
+                hx-delete="/api/sessions/{{ sid }}" data-live
                 hx-target="#toast-area"
                 hx-swap="beforeend"
                 hx-confirm="{% if open_orders and positions %}Cancels its resting orders and closes {{ closes }} first, then deletes it and all its data; nothing is deleted if a cancel fails or a close hasn't filled yet.{% elif open_orders %}Cancels its resting orders first, then deletes it and all its data; nothing is deleted if a cancel fails.{% elif positions %}Closes {{ closes }} first, then deletes it and all its data; nothing is deleted if a close hasn't filled yet.{% else %}All its data is deleted with it.{% endif %} This cannot be undone."

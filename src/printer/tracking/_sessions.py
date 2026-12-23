@@ -167,6 +167,10 @@ class SessionsMixin(RunsMixin, SearchMixin):
             (session_id,),
         )
 
+    async def mark_session_sleeping(self, session_id: str) -> None:
+        """Set the session's status to sleeping and nothing else."""
+        await self._write("UPDATE sessions SET status = 'sleeping' WHERE id = ?", (session_id,))
+
     async def set_next_wake_at(self, session_id: str, cycle_id: str, wake_at: datetime) -> None:
         """Record next wake time on both the session and the cycle."""
         wake_iso = _ts(wake_at)

@@ -340,6 +340,40 @@ class TestVerifySessionLedger:
         assert [m.field for m in mismatches] == ["realized_pnl"]
         assert Decimal(mismatches[0].delta) > Decimal("17")
 
+    async def test_alpaca_crypto_cut_buys_replay_exactly(
+        self, tracking_store: TrackingStore, vbook: VirtualBook, alpaca: AlpacaBroker
+    ) -> None:
+        """Buys whose net Alpaca cuts to 9 places, then a sale of all of it: the
+        journaled in-base fees replay the cut quantities and the flat close."""
+        for order_id, qty, price in (
+            ("b1", "0.197859163", "59.471"),
+            ("b2", "0.214347427", "59.4511"),
+            ("b3", "0.230874519", "59.47"),
+        ):
+            await _place_and_fill(
+                vbook,
+                order_id,
+                "SOL/USD",
+                OrderSide.BUY,
+                Decimal(qty),
+                Decimal(price),
+                broker=alpaca,
+            )
+        assert (await _replayed(tracking_store, "SOL/USD")).qty == Decimal("0.641473405")
+        await _place_and_fill(
+            vbook,
+            "s1",
+            "SOL/USD",
+            OrderSide.SELL,
+            Decimal("0.641473405"),
+            Decimal("59.3"),
+            Decimal("0.10"),
+            alpaca,
+        )
+        replayed = await _replayed(tracking_store, "SOL/USD")
+        assert (replayed.qty, replayed.fully_journaled) == (Decimal(0), True)
+        assert await verify_session_ledger(tracking_store, _SID) == []
+
     async def test_journaled_position_compares_exactly(
         self, tracking_store: TrackingStore, vbook: VirtualBook
     ) -> None:

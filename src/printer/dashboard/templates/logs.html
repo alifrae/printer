@@ -9,27 +9,27 @@
     </div>
 
     <div class="log-controls">
-        <select id="log-level" aria-label="Minimum level" onchange="reconnectLogStream()">
+        <select id="log-level" aria-label="Minimum level" onchange="reconnectLogStream()" data-live>
             {% for l in levels %}
             <option value="{{ l }}" {% if l == level %}selected{% endif %}>{{ l | capitalize }}+</option>
             {% endfor %}
         </select>
 
-        <select id="log-strategy" aria-label="Strategy" onchange="reconnectLogStream()">
+        <select id="log-strategy" aria-label="Strategy" onchange="reconnectLogStream()" data-live>
             <option value="">All strategies</option>
             {% for s in strategies %}
             <option value="{{ s }}" {% if s == strategy %}selected{% endif %}>{{ s }}</option>
             {% endfor %}
         </select>
 
-        <select id="log-component" aria-label="Component" onchange="reconnectLogStream()">
+        <select id="log-component" aria-label="Component" onchange="reconnectLogStream()" data-live>
             <option value="">All components</option>
             {% for c in components %}
             <option value="{{ c }}" {% if c == component %}selected{% endif %}>{{ c }}</option>
             {% endfor %}
         </select>
 
-        <select id="log-event" aria-label="Event" onchange="reconnectLogStream()">
+        <select id="log-event" aria-label="Event" onchange="reconnectLogStream()" data-live>
             <option value="">All events</option>
             {% for e in events %}
             <option value="{{ e }}" {% if e == event %}selected{% endif %}>{{ e }}</option>

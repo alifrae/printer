@@ -1,11 +1,13 @@
 """Tests for the crypto MCP server tool handlers."""
 
+import json
 from datetime import UTC, datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock
 
 import pytest
 from fastmcp.exceptions import ToolError
+from pydantic_core import to_json
 
 from printer.brokers.alpaca.crypto_market_data import CryptoMarketDataClient
 from printer.config import RiskLimits
@@ -235,15 +237,19 @@ class TestPlaceOrder:
         assert result.status == OrderStatus.FILLED
 
     async def test_crypto_notional_market_buy_reserves(self, tracking_store: TrackingStore) -> None:
-        """An unfilled notional buy reserves its notional (to the synthetic qty's
-        precision) until its fill is booked."""
+        """An unfilled notional buy reads back its notional, and reserves it (to the
+        synthetic qty's precision) until its fill is booked."""
         state = await _make_crypto_state(
             tracking_store, risk_limits=RiskLimits(max_exposure=Decimal("1500"))
         )
-        state.broker.submit_order.return_value = _sample_order(status=OrderStatus.ACCEPTED)
+        state.broker.submit_order.return_value = _sample_order(
+            status=OrderStatus.ACCEPTED
+        ).model_copy(update={"qty": None, "notional": Decimal("1000")})
         ctx = make_ctx(state)
 
-        await place_crypto_order(symbol="BTC/USD", notional=1000.0, side="buy", ctx=ctx)
+        result = await place_crypto_order(symbol="BTC/USD", notional=1000.0, side="buy", ctx=ctx)
+        body = json.loads(to_json(result))
+        assert "qty" not in body and body["notional"] == "1000"
         pending = await tracking_store.get_pending_buy_notional_by_symbol("test-session")
         assert abs(pending["BTC/USD"] - Decimal("1000")) < Decimal("0.01")
         with pytest.raises(ToolError, match="reserved by your unfilled buy orders"):

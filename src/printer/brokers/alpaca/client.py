@@ -158,7 +158,8 @@ def parse_order(data: dict[str, Any]) -> Order:
     return Order(
         id=str(data["id"]),
         symbol=symbol,
-        qty=to_decimal(data.get("qty") or 0),  # notional orders report qty=null
+        qty=opt_decimal(data.get("qty")),
+        notional=opt_decimal(data.get("notional")),
         filled_qty=to_decimal(data.get("filled_qty") or 0),
         side=side,
         order_type=OrderType(data["type"]),

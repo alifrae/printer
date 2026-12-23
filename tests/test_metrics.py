@@ -113,6 +113,26 @@ def _snap(
     )
 
 
+def _spy_path(*prices: str) -> list[PortfolioSnapshot]:
+    """Hourly snapshots of a $10k book with no P&L while SPY trades at ``prices``."""
+    return [
+        _snap(
+            Decimal("10000"),
+            hour,
+            capital_allocation=Decimal("10000"),
+            benchmark_symbol="SPY",
+            benchmark_price=Decimal(price),
+        )
+        for hour, price in enumerate(prices)
+    ]
+
+
+def _benchmark_return(snaps: list[PortfolioSnapshot]) -> Decimal:
+    alpha = compute_alpha(snaps)
+    assert alpha is not None
+    return alpha.benchmark_return
+
+
 class TestPortfolioMetrics:
     def test_empty_snapshots(self) -> None:
         m = compute_portfolio_metrics([])
@@ -368,10 +388,10 @@ class TestComputeAlpha:
         assert alpha.benchmark_return == Decimal("0.02")
         assert alpha.alpha == Decimal("-0.01")
 
-    def test_benchmark_capital_weighted_across_add(self) -> None:
+    def test_benchmark_buys_on_capital_add(self) -> None:
         # $10k base makes $300 (SPY +10%), then +$10k injected (SPY flat), then $20k
-        # base makes $400 (SPY +10%). The benchmark holds the same dollars deployed:
-        # $10k through the first 10% move, $20k through the second.
+        # base makes $400 (SPY +10%). The benchmark's $10k gains $1k on the first move,
+        # the add buys $10k more, and its $21k rides the second.
         snaps = [
             _snap(
                 Decimal("10000"),
@@ -412,13 +432,16 @@ class TestComputeAlpha:
         assert alpha is not None
         # Strategy: $700 net over current $20k base = 3.5%.
         assert alpha.strategy_return == Decimal("0.035")
-        # Benchmark: 10000*0.10 + 20000*0.10 = $3000 over $20k = 15%.
-        assert alpha.benchmark_return == Decimal("0.15")
-        assert alpha.alpha == Decimal("0.035") - Decimal("0.15")
+        assert (
+            alpha.benchmark_return
+            == (10000 * Decimal("0.10") + (20000 + 1000) * Decimal("0.10")) / 20000
+        )
+        assert alpha.alpha == Decimal("0.035") - Decimal("0.155")
 
-    def test_benchmark_capital_weighted_across_withdrawal(self) -> None:
+    def test_benchmark_sells_on_withdrawal(self) -> None:
         # $10k base makes $1000 (SPY +4%), withdraw $5k (SPY flat), then loses $250 on
-        # $5k (SPY +10%). Benchmark holds $10k through the first move, $5k through the last.
+        # $5k (SPY +10%). The benchmark's $10k gains $400 on the first move, the
+        # withdrawal sells $5k, and its $5.4k rides the last.
         snaps = [
             _snap(
                 Decimal("10000"),
@@ -458,9 +481,63 @@ class TestComputeAlpha:
         assert alpha is not None
         # Strategy: $750 net over current $5k base = 15%.
         assert alpha.strategy_return == Decimal("0.15")
-        # Benchmark: 10000*0.04 + 5000*0.10 = $900 over $5k = 18%.
-        assert alpha.benchmark_return == Decimal("0.18")
-        assert alpha.alpha == Decimal("0.15") - Decimal("0.18")
+        assert (
+            alpha.benchmark_return
+            == (10000 * Decimal("0.04") + (5000 + 400) * Decimal("0.10")) / 5000
+        )
+        assert alpha.alpha == Decimal("0.15") - Decimal("0.188")
+
+    def test_benchmark_path_back_to_its_start_returns_zero(self) -> None:
+        assert _benchmark_return(_spy_path("100", "125", "100")) == 0
+
+    def test_benchmark_return_is_the_same_at_any_snapshot_cadence(self) -> None:
+        dense = _spy_path("100", "120", "90", "108", "135", "121")
+        sparse = [dense[0], dense[2], dense[5]]
+        ends = [dense[0], dense[5]]
+        assert [_benchmark_return(run) for run in (dense, sparse, ends)] == [Decimal("0.21")] * 3
+
+    def test_skipped_benchmark_segment_carries_the_holding(self) -> None:
+        assert (
+            _benchmark_return(_spy_path("100", "110", "55", "60.5"))
+            == (10000 * Decimal("0.10") + 11000 * Decimal("0.10")) / 10000
+        )
+
+    def test_withdrawal_beyond_the_benchmark_value_empties_it(self) -> None:
+        steps = [("10000", "100"), ("10000", "80"), ("1000", "80"), ("1000", "100")]
+        snaps = [
+            _snap(
+                Decimal(capital),
+                hour,
+                capital_allocation=Decimal(capital),
+                benchmark_symbol="SPY",
+                benchmark_price=Decimal(price),
+            )
+            for hour, (capital, price) in enumerate(steps)
+        ]
+        assert _benchmark_return(snaps) == 10000 * Decimal("-0.20") / 1000
+
+    def test_benchmark_restarts_where_an_allocation_is_set(self) -> None:
+        def path(*allocations: Decimal | None) -> list[PortfolioSnapshot]:
+            return [
+                _snap(
+                    Decimal("100000"),
+                    hour,
+                    capital_allocation=allocation,
+                    benchmark_symbol="SPY",
+                    benchmark_price=Decimal(price),
+                )
+                for hour, (allocation, price) in enumerate(
+                    zip(allocations, ["100", "110", "110", "121"], strict=True)
+                )
+            ]
+
+        flipped = path(None, None, Decimal("10000"), Decimal("10000"))
+        alpha = compute_alpha(flipped)
+        assert alpha is not None
+        assert alpha.window_start == flipped[2].timestamp
+        assert alpha.benchmark_return == Decimal("0.10")
+        steady = path(*[Decimal("10000")] * 4)
+        assert _benchmark_return(steady) == Decimal("0.21")
 
     def test_alpha_negative_after_seed_then_funding(self) -> None:
         # Regression: a tiny seed that earns a few dollars (a big % of the seed), then a

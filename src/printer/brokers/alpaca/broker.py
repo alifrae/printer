@@ -9,13 +9,14 @@ protocols; the HTTP client is a private implementation detail.
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from typing import Any
 
 from printer.brokers.alpaca.client import AlpacaAPIError, AlpacaClient
 from printer.brokers.alpaca.corporate_actions import CorporateAction
 from printer.brokers.alpaca.fees import (
     CRYPTO_FEE_RATE,
+    CRYPTO_QTY_QUANTUM,
     classify_alpaca_symbol,
     estimate_usd_fee,
 )
@@ -228,8 +229,9 @@ class AlpacaBroker:
         filled_avg_price: Decimal,
         side: OrderSide,
     ) -> Decimal:
-        # Alpaca charges the crypto taker fee in the base asset on BUYs only
-        # (the reported filled_qty is gross; the net held is qty*(1-rate)).
+        # Alpaca charges the crypto taker fee in the base asset on BUYs only:
+        # filled_qty is gross, and the position gains the net cut to the 9
+        # places Alpaca holds, so the fee is what the cut leaves off the fill.
         # Sells are charged in USD — see ``estimate_fee``.  Stock fills have
         # no base-asset fee component.
         del filled_avg_price  # unused — Alpaca's base-fee is a flat % of qty
@@ -237,7 +239,8 @@ class AlpacaBroker:
             return ZERO
         if side != OrderSide.BUY or filled_qty <= ZERO:
             return ZERO
-        return filled_qty * CRYPTO_FEE_RATE
+        net = (filled_qty * (1 - CRYPTO_FEE_RATE)).quantize(CRYPTO_QTY_QUANTUM, ROUND_DOWN)
+        return filled_qty - net
 
     async def close(self) -> None:
         await self._client.close()

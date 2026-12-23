@@ -44,6 +44,7 @@ from printer.agents.sleep.relevance import EmbeddingGate
 from printer.brokers import SessionBrokers
 from printer.brokers.kalshi.broker import KalshiBroker
 from printer.config import RiskLimits, Settings
+from printer.core.manager import StrategyManager
 from printer.core.risk import RiskManager
 from printer.core.services import SessionServices
 from printer.core.sleep_phase import RoleHarnesses, SleepDeps
@@ -1191,6 +1192,30 @@ async def fake_loop(*args: object, **kwargs: object) -> None:
     await shutdown.wait()  # type: ignore[union-attr]
 
 
+async def start_then_stop(manager: StrategyManager, name: str) -> str:
+    """Start strategy *name* and stop it through ``stop_session``; returns the session's
+    id once its loop has marked it STOPPED and exited, as the real loop does. Makes no
+    manager call after the stop, so the finished loop's entry stays registered."""
+
+    async def loop(
+        _strategy: object,
+        services: SessionServices,
+        stop_requested: asyncio.Event,
+        *,
+        session_id: str,
+        **_kwargs: object,
+    ) -> None:
+        await stop_requested.wait()
+        await services.store.complete_session(session_id, SessionStatus.STOPPED)
+
+    with patch("printer.core.manager.run_strategy_loop", side_effect=loop):
+        session_id = await manager.start_strategy(name)
+        [entry] = manager.list_active()
+        assert await manager.stop_session(session_id)
+        await entry.task
+    return session_id
+
+
 # ── Market data factories ────────────────────────────────────────────────
 
 
@@ -2281,7 +2306,6 @@ def tool_mcp_host(mcp: object | None = None) -> MagicMock:
 
 def app_over_credentials(make_app: Callable[..., FastAPI], credentials: Credentials) -> FastAPI:
     """A dashboard app whose manager runs *credentials* for Claude."""
-    from printer.core.manager import StrategyManager
     from printer.harnesses.claude_agent_sdk import ClaudeCodeLogin
 
     mgr = MagicMock(

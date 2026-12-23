@@ -23,7 +23,7 @@
         {% if error %}
         <p class="error">{{ error }}</p>
         {% endif %}
-        <form method="post" action="/login">
+        <form method="post" action="/login" data-live>
             {# Single-user login: the fixed username only gives password
                managers (iCloud Keychain) an account to file the password under. #}
             <input type="text" name="username" value="printer" autocomplete="username" hidden>

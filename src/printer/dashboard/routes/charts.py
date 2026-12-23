@@ -1,6 +1,6 @@
 """PnL chart data API routes."""
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Any
@@ -30,23 +30,24 @@ _RANGE_DELTAS: dict[str, timedelta | None] = {
 _CHART_POINT_TARGET = 1000
 
 
-def _downsample(snaps: list[PortfolioSnapshot], target: int) -> list[PortfolioSnapshot]:
-    """Evenly stride ``snaps`` down to ``<= target`` points, keeping first and last."""
+def _downsample(
+    snaps: list[PortfolioSnapshot], target: int, keep: Collection[str] = ()
+) -> list[PortfolioSnapshot]:
+    """Evenly stride ``snaps`` down to about ``target`` points, keeping the first, the
+    last and any whose id is in ``keep``."""
     if len(snaps) <= target:
         return snaps
     stride = len(snaps) / target
-    out = [snaps[int(i * stride)] for i in range(target)]
-    if out[-1] is not snaps[-1]:
-        out.append(snaps[-1])
-    return out
+    picked = {int(i * stride) for i in range(target)} | {len(snaps) - 1}
+    return [s for i, s in enumerate(snaps) if i in picked or s.id in keep]
 
 
 def _rebased_benchmark_pnls(bench_run: list[BenchmarkSnapshot]) -> dict[str, Decimal]:
     """Benchmark P&L per snapshot, rebased so the first point equals the strategy's P&L there.
 
-    The underlying curve is money-weighted (``benchmark_pnl_curve``); rebasing by the
-    strategy's ``total_pnl`` at the first benchmark snap keeps the chart's visual gap
-    equal to dollar alpha.
+    The underlying curve is the session's capital held in the benchmark
+    (``benchmark_pnl_curve``); rebasing by the strategy's ``total_pnl`` at the first
+    benchmark snap keeps the chart's visual gap equal to dollar alpha.
     """
     if not bench_run:
         return {}
@@ -55,21 +56,6 @@ def _rebased_benchmark_pnls(bench_run: list[BenchmarkSnapshot]) -> dict[str, Dec
         return {}
     baseline_pnl = bench_run[0].snap.total_pnl
     return {snap_id: baseline_pnl + value for snap_id, value in curve.items()}
-
-
-def _snapshots_to_pnl_points(snapshots: Sequence[PortfolioSnapshot]) -> list[dict[str, float]]:
-    """Convert snapshots to PnL chart data points; matches the alpha KPI window."""
-    sorted_snaps = sorted(snapshots, key=lambda s: s.timestamp)
-    bench_pnls = _rebased_benchmark_pnls(latest_benchmark_run(list(sorted_snaps)))
-
-    points: list[dict[str, float]] = []
-    for s in sorted_snaps:
-        point: dict[str, float] = {"timestamp": s.timestamp.timestamp(), "pnl": float(s.total_pnl)}
-        bench_pnl = bench_pnls.get(s.id)
-        if bench_pnl is not None:
-            point["benchmark_pnl"] = float(bench_pnl)
-        points.append(point)
-    return points
 
 
 def _parse_et_date(value: str, field: str) -> date:
@@ -121,10 +107,21 @@ def _to_chart_points(
     recorded, whose P&L starts at $0 by definition and ends on the lifetime figure.
 
     Rebasing shifts both the strategy and benchmark lines by the first point's P&L, so
-    each series starts at 0 and the gap (dollar alpha) is preserved.
+    each series starts at 0 and the gap (dollar alpha) is preserved. The benchmark
+    line comes from every snapshot, before downsampling, and keeps its run's ends, so
+    it ends where ``compute_alpha`` does on the same snapshots.
     """
     snaps = sorted(snapshots, key=lambda s: s.timestamp)
-    points = _snapshots_to_pnl_points(_downsample(snaps, _CHART_POINT_TARGET))
+    run = latest_benchmark_run(snaps)
+    bench_pnls = _rebased_benchmark_pnls(run)
+    ends = (run[0].snap.id, run[-1].snap.id) if bench_pnls else ()
+    points: list[dict[str, float]] = []
+    for s in _downsample(snaps, _CHART_POINT_TARGET, keep=ends):
+        point: dict[str, float] = {"timestamp": s.timestamp.timestamp(), "pnl": float(s.total_pnl)}
+        bench_pnl = bench_pnls.get(s.id)
+        if bench_pnl is not None:
+            point["benchmark_pnl"] = float(bench_pnl)
+        points.append(point)
     if points and since is not None:
         shift = points[0]["pnl"]
         for p in points:

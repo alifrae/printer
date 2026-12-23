@@ -42,6 +42,7 @@ from printer.trading.models import (
     Order,
     OrderClass,
     OrderSide,
+    OrderStatus,
     OrderType,
     Position,
     ReconciliationDrift,
@@ -713,6 +714,8 @@ class VirtualBook:
     ) -> FillStatusResult:
         """Book the broker's cumulative fill, then record its status if it changed.
 
+        An order reported ``filled`` first takes its filled quantity as its qty:
+        a notional order's qty is an estimate until it fills.
         A fill past what's booked that can't be booked (no price, or a failed
         write) keeps a terminal status off the order: reconciliation revisits
         only working orders, so it stays working until a pass books the fill.
@@ -723,6 +726,8 @@ class VirtualBook:
         row = await self._store.get_session_order(order_id)
         if row is None:
             raise RuntimeError(f"No order {order_id} to record")
+        if status == OrderStatus.FILLED and filled_qty != row.qty:
+            await self._store.update_session_order(order_id, qty=filled_qty)
         booked, unbooked = await self._book_reported_fill(
             row, filled_qty, filled_avg_price, fee=fee, broker=broker
         )
@@ -819,8 +824,9 @@ class VirtualBook:
             # premium-notional handling for legs when they are.
             raise NotImplementedError("OCC bracket legs not supported")
         for leg in legs:
-            if leg.side is None:  # only mleg parents lack a side; bracket legs never do
-                raise RuntimeError("Bracket leg missing side")
+            # Only mleg parents lack a side, and notional orders a qty; bracket legs never do.
+            if leg.side is None or leg.qty is None:
+                raise RuntimeError("Bracket leg missing side/qty")
             await self.record_order(
                 order_id=leg.id,
                 client_order_id=leg.client_order_id or f"leg-{leg.id[:12]}",

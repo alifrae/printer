@@ -1,5 +1,5 @@
-"""`printer openai-auth`: Sign in with ChatGPT for this machine or another, import, and
-sign out.
+"""`printer openai-auth`: Sign in with ChatGPT for this machine or another, import, sign
+out, and check the endpoint.
 
 A machine without a browser (a VPS) gets its sign-in down a pipe: it prints its host ID,
 this machine signs in for that ID and writes the record to stdout, and the record goes
@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Annotated
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from printer.config import OPENAI_API_BASE_URL, Settings
 from printer.harnesses.custom.openai_record import (
@@ -39,13 +40,15 @@ from printer.harnesses.custom.openai_signin import (
     stash_client_id,
     stash_host,
 )
+from printer.support.types import AgentHarnessType, AgentRole
 
 if TYPE_CHECKING:
     from printer.harnesses.custom.openai_auth import OpenAIAuth
+    from printer.harnesses.custom.openai_provider import ProbeProvider
 
 openai_auth_app = typer.Typer(
     name="openai-auth",
-    help="Sign in with ChatGPT for the custom_openai harness",
+    help="Sign in with ChatGPT for the custom_openai harness, or check its endpoint",
     no_args_is_help=True,
 )
 
@@ -152,6 +155,17 @@ def _sign_out() -> bool:
     return True
 
 
+@openai_auth_app.command("check")
+def check_cmd() -> None:
+    """Send the custom_openai endpoint each model and effort its runs use, and report how
+    it answered; exit 1 unless every one works."""
+    from printer.cli_setup import load_settings_or_exit
+
+    settings = load_settings_or_exit("Fix it in .env, then run the check again.")
+    if not asyncio.run(check(settings)):
+        raise typer.Exit(1)
+
+
 # ── `printer setup` ─────────────────────────────────────────────────────────
 
 
@@ -240,51 +254,88 @@ def setup_menu(env_file: str) -> None:
                         'OpenAI-compatible endpoints"); then Check.'
                     )
             case "4":
-                asyncio.run(_check(Settings()))
+                asyncio.run(check(Settings()))
             case "5":
                 _sign_out()
             case _:
                 return
 
 
-async def _check(settings: Settings) -> None:
-    """Each model a role runs on custom_openai, ``MODELS__*`` overrides applied, is in
-    the endpoint's catalog (the ops monitor's when it runs there); on an endpoint other
-    than OpenAI's, the roles left on an OpenAI default it doesn't list are named with the
-    settings that move them; and the agent's model makes a tool-call round trip."""
+async def check(settings: Settings) -> bool:
+    """Send each model and effort pair custom_openai runs use (``_pairs``) a run's
+    requests on the configured endpoint, a tool call and then the final report, and
+    print how it answered; whether every pair works."""
     from printer.harnesses.custom.openai_auth import load_openai_auth
+    from printer.harnesses.custom.openai_provider import OpenAIResponsesProvider
+    from printer.harnesses.custom.provider import ProviderError
+    from printer.support.model_config import DEFAULTS
 
     auth = load_openai_auth(settings)
+    err.print(f"Checking custom_openai at {escape(auth.base_url)} ({auth.status().label})")
+    # The model list is the endpoint's, whichever model a provider is built for.
+    lister = OpenAIResponsesProvider(auth=auth)
     try:
-        await _check_models(settings, auth)
-    except Exception as e:  # a setup check reports every failure the same way
-        err.print(f"[red]✕[/red] Check failed: {e}")
+        pairs = await _pairs(settings, auth)
+        catalog: dict[str, list[str] | None] | None = None
+        try:
+            catalog = await lister.catalog()
+        except ProviderError as e:
+            err.print(
+                f"  [yellow]![/yellow] {escape(str(e))}: no model list to check the names "
+                "against. Runs don't read it, so the check goes on."
+            )
+        if catalog is not None and auth.base_url != OPENAI_API_BASE_URL:
+            stale = sorted(
+                role.config_key
+                for (name, _), roles in pairs.items()
+                for role in roles
+                if name == DEFAULTS[role][AgentHarnessType.CUSTOM_OPENAI][0] and name not in catalog
+            )
+            if stale:
+                err.print(
+                    f"  [yellow]![/yellow] Still on OpenAI's default models, which "
+                    f"{escape(auth.base_url)} doesn't list: {', '.join(stale)}. Set "
+                    "CUSTOM_OPENAI__MODEL and CUSTOM_OPENAI__EFFORT for every custom_openai "
+                    "role, or MODELS__<ROLE>__MODEL and __EFFORT for one. A strategy's model "
+                    "or roles block overrides both."
+                )
+        failed = 0
+        for (model, effort), roles in sorted(pairs.items()):
+            works, lines = await _probe_pair(settings, auth, catalog, model, effort)
+            failed += not works
+            mark = "[green]✓[/green]" if works else "[red]✕[/red]"
+            keys = ", ".join(sorted(role.config_key for role in roles))
+            pair = escape(f"{model} at {effort} ({keys})")
+            err.print(f"{mark} {pair}", *map(escape, lines), sep="\n    ")
+    except Exception as e:  # a check reports every failure the same way
+        err.print(f"[red]✕[/red] Check failed: {escape(str(e))}")
+        return False
     finally:
+        await lister.aclose()
         await auth.aclose()
+    if failed:
+        err.print(f"[red]✕[/red] {failed} of {len(pairs)} model and effort pairs failed")
+    else:
+        err.print(f"[green]✓[/green] Every model and effort pair works ({len(pairs)} checked)")
+    return not failed
 
 
-async def _check_models(settings: Settings, auth: OpenAIAuth) -> None:
+async def _pairs(settings: Settings, auth: OpenAIAuth) -> dict[tuple[str, str], list[AgentRole]]:
+    """Each model and effort pair custom_openai runs use, with the roles on it: each role
+    as a custom_openai strategy's session runs it, and the ops monitor on the harness the
+    server picks for it."""
     from printer.agents.background.ops_monitor import ops_harness
     from printer.core.readiness import model_sign_ins
     from printer.harnesses.base import load_harness_credentials
     from printer.harnesses.claude_agent_sdk import ClaudeCodeLogin
-    from printer.harnesses.custom.openai_provider import (
-        OpenAIResponsesProvider,
-        catalog_gap,
-        wire_effort,
-    )
     from printer.support.model_config import (
         DEFAULTS,
         resolve_model,
         resolve_role,
         resolve_session_role,
     )
-    from printer.support.types import AgentHarnessType, AgentRole
-    from printer.support.utils import pluralize
 
     custom = AgentHarnessType.CUSTOM_OPENAI
-    # Each role as a custom_openai strategy's session runs it, and the ops monitor on the
-    # harness the server picks for it.
     model, effort = resolve_model(AgentRole.AGENT, custom, defaults=settings.models)
     runs = {
         role: resolve_session_role(role, custom, defaults=settings.models)
@@ -297,44 +348,90 @@ async def _check_models(settings: Settings, auth: OpenAIAuth) -> None:
         runs[AgentRole.OPS_MONITOR] = resolve_role(
             AgentRole.OPS_MONITOR, ops, defaults=settings.models
         )
-    users: dict[tuple[str, str], list[AgentRole]] = {(model, effort): [AgentRole.AGENT]}
+    pairs: dict[tuple[str, str], list[AgentRole]] = {(model, effort): [AgentRole.AGENT]}
     for role, (harness, name, wanted) in runs.items():
         if harness is custom:
-            users.setdefault((name, wanted), []).append(role)
-    provider = OpenAIResponsesProvider(
-        model, effort, auth=auth, native_web_search=settings.native_web_search
-    )
+            pairs.setdefault((name, wanted), []).append(role)
+    return pairs
+
+
+async def _probe_pair(
+    settings: Settings,
+    auth: OpenAIAuth,
+    catalog: dict[str, list[str] | None] | None,
+    model: str,
+    effort: str,
+) -> tuple[bool, list[str]]:
+    """Whether a run's requests for *model* at *effort* work, and what came back."""
+    from printer.harnesses.custom.openai_provider import ProbeProvider, catalog_gap, wire_effort
+    from printer.harnesses.custom.provider import AuthError, ProviderError
+    from printer.harnesses.custom.types import ThinkingBlock, Usage
+
     try:
-        catalog = await provider.catalog()
-        unserved = 0
-        for (name, wanted), roles in sorted(users.items()):
-            gap = catalog_gap(catalog, name, wire_effort(wanted, auth.base_url))
-            mark = "[red]✕[/red]" if gap else "[green]✓[/green]"
-            keys = ", ".join(sorted(role.config_key for role in roles))
-            err.print(f"  {mark} {name} at {wanted} ({keys}): {gap or 'listed'}")
-            if gap:
-                unserved += len(roles)
-        if auth.base_url != OPENAI_API_BASE_URL:
-            stale = sorted(
-                role.config_key
-                for (name, _), roles in users.items()
-                for role in roles
-                if name == DEFAULTS[role][custom][0] and name not in catalog
-            )
-            if stale:
-                err.print(
-                    f"  [yellow]![/yellow] Still on OpenAI's default models, which "
-                    f"{auth.base_url} doesn't list: {', '.join(stale)}. Set "
-                    "CUSTOM_OPENAI__MODEL and CUSTOM_OPENAI__EFFORT for every custom_openai "
-                    "role, or MODELS__<ROLE>__MODEL and __EFFORT for one. A strategy's model "
-                    "or roles block overrides both."
-                )
-        await provider.healthcheck()
-        answered = f"{model} called a tool and answered from its result"
-        if unserved:
-            err.print(f"  {answered}")
-            msg = f"{pluralize(unserved, 'role')} on a model or effort the endpoint doesn't offer"
-            raise ValueError(msg)
-        err.print(f"[green]✓[/green] {answered}")
+        provider = ProbeProvider(
+            model, effort, auth=auth, native_web_search=settings.native_web_search
+        )
+    except ValueError as e:  # what a start refuses: an effort it can't send, no window
+        return False, [str(e)]
+    sent = wire_effort(effort, auth.base_url)
+    problem = None if catalog is None else catalog_gap(catalog, model, sent)
+    lines = [] if catalog is None else [f"model list: {problem or 'listed'}"]
+    try:
+        turns = await provider.round_trip()
+    except (ProviderError, AuthError) as e:
+        problem = _refusal(auth, provider, e)
+        lines.append(problem)
+    else:
+        lines.append("round trip: called the tool, then submitted the report")
+        # Absent reasoning says nothing: a turn this easy may not make the model think.
+        if sent is None:
+            lines.append("reasoning: not asked for (effort none)")
+        elif any(isinstance(b, ThinkingBlock) for turn in turns for b in turn.content):
+            lines.append("reasoning: came back")
+        usages = [u for u in provider.usages if isinstance(u, dict)]
+        cached = all("cached_tokens" in (u.get("input_tokens_details") or {}) for u in usages)
+        usage = f"reported, {'with' if cached else 'without'} cached-token counts"
+        if len(usages) < len(provider.usages):
+            usage = "not reported, so runs show no tokens or cost and never compact"
+        lines.append(f"usage: {usage}")
     finally:
         await provider.aclose()
+    priced = provider.cost_estimate(Usage()) is not None
+    lines += [
+        f"context window: {provider.context_window:,} tokens",
+        f"price: {'known' if priced else 'none known, so its runs show no cost'}",
+    ]
+    return problem is None, lines
+
+
+_ENDPOINTS_DOC = 'docs/operations.md, "Other OpenAI-compatible endpoints"'
+
+
+def _refusal(auth: OpenAIAuth, provider: ProbeProvider, e: Exception) -> str:
+    """Why *provider*'s round trip failed: in plain words, with what to do, for the
+    answers that have a plain cause."""
+    url, error = f"{auth.base_url}/responses", provider.error
+    if provider.unreadable:
+        return f"{url} {provider.unreadable} ({_ENDPOINTS_DOC})."
+    if provider.status == 404 and not error.message:
+        return (
+            f"{url} answered 404: the endpoint doesn't serve the Responses API, which "
+            f"custom_openai needs. A gateway in front of it can ({_ENDPOINTS_DOC})."
+        )
+    if not error.param:
+        return f"round trip: {e}"
+    fix = (
+        "Every custom_openai request sends it, and no setting leaves it out: a gateway in "
+        f"front of the endpoint that drops it can ({_ENDPOINTS_DOC})."
+    )
+    if error.param == "model":
+        fix = "Set a model it serves: CUSTOM_OPENAI__MODEL, or MODELS__<ROLE>__MODEL for one role."
+    elif error.param == "reasoning.effort":
+        fix = (
+            "Set an effort it takes: CUSTOM_OPENAI__EFFORT, or MODELS__<ROLE>__EFFORT for one role."
+        )
+    elif error.param == "include" or error.param.startswith("reasoning"):
+        fix = "Effort none leaves the reasoning fields out, and the model's reasoning with them."
+    elif error.param == "tools" and auth.web_search:
+        fix = "If it's the hosted web search, CUSTOM_OPENAI__WEB_SEARCH=false leaves it out."
+    return f"the endpoint refused {error.param}: {error.message} {fix}"

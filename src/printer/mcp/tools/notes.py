@@ -111,7 +111,7 @@ async def get_note(
         raise ToolError("No session context — cannot retrieve note")
     note = await state.tracker.get_note(state.session_id, key)
     if note is None:
-        raise ToolError(note_not_found_message(key))
+        raise BenignToolError(note_not_found_message(key))
     return NoteContent(key=note.key, content=note.content, updated_at=note.updated_at)
 
 

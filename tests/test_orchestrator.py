@@ -3024,6 +3024,50 @@ class TestSetupFailureHandling:
         assert unfinished[1] is not None and unfinished[1].acted == 0
         assert "Previous Cycle Attempt" not in (cycles[0].prompt or "")
 
+    async def test_its_backoff_reads_sleeping_with_no_wake_time(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        """With no row there's no wake time to save, but the session sleeps all the
+        same: sleeping during the backoff (with no wake time, so a restart retries at
+        once), running again on the retry."""
+        settings = make_settings(max_consecutive_failures=5)
+        strategy = make_strategy(default_interval_seconds=1)
+        session_id = await _new_session(tracking_store, strategy, settings)
+        seen: list[tuple[str, SessionStatus, datetime | None]] = []
+
+        async def note(at: str) -> None:
+            session = await tracking_store.get_session(session_id)
+            assert session is not None
+            seen.append((at, session.status, session.next_wake_at))
+
+        async def fail_setup(*args: Any, **kwargs: Any) -> CycleOutcome:
+            await note("attempt")
+            raise RuntimeError("broker clock fetch exploded")
+
+        async def backoff(**kwargs: Any) -> tuple[None, None]:
+            await note("backoff")
+            return None, None
+
+        with (
+            patch("printer.core.orchestrator._get_harness", return_value=harness_mock()),
+            patch("printer.core.orchestrator.run_cycle", side_effect=fail_setup),
+            patch("printer.core.orchestrator.sleep_between_cycles", side_effect=backoff),
+        ):
+            await run_strategy_loop(
+                strategy,
+                make_services(tracking_store, settings, mcp_http_url=_TEST_MCP_URL),
+                asyncio.Event(),
+                max_cycles=2,
+                session_brokers=mock_session_brokers(alpaca=mock_alpaca_client()),
+                session_id=session_id,
+            )
+
+        assert seen == [
+            ("attempt", SessionStatus.RUNNING, None),
+            ("backoff", SessionStatus.SLEEPING, None),
+            ("attempt", SessionStatus.RUNNING, None),
+        ]
+
 
 class TestErrorBackoff:
     async def test_salvaged_report_with_past_wake_at_floors_sleep(

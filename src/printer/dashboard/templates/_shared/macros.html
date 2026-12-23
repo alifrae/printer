@@ -27,10 +27,10 @@
     <button type="button" class="range-btn" data-range="1M">1M</button>
     <button type="button" class="range-btn active" data-range="all">All</button>
     <button type="button" class="range-btn range-btn-custom" data-range="custom"
-            popovertarget="range-pop">Custom &#9662;</button>
+            popovertarget="range-pop" data-live>Custom &#9662;</button>
 </div>
 <div id="range-pop" popover class="range-pop">
-    <form class="range-pop-form">
+    <form class="range-pop-form" data-live>
         <label class="range-pop-field">From
             <input type="date" name="start" autocomplete="off">
         </label>
@@ -60,7 +60,7 @@
     <div class="chart-range" role="group" aria-label="{{ label }}">
         {% for value, text in (("open", "Open"), ("all", "All")) %}
         <button type="button" class="range-btn{% if show == value %} active{% endif %}"
-                hx-get="{{ partial_url }}?per_page={{ per_page }}&amp;show={{ value }}&amp;page=1"
+                hx-get="{{ partial_url }}?per_page={{ per_page }}&amp;show={{ value }}&amp;page=1" data-live
                 hx-target="closest .paginated-table" hx-swap="outerHTML">{{ text }}</button>
         {% endfor %}
     </div>
@@ -70,7 +70,7 @@
 {% macro outcome_form(action, row, note_id) -%}
 {# Operator outcome controls for a finding or feedback `row`, posting to `action`.
    The note input's `note_id` must be unique on the page. #}
-<form class="outcome-form" hx-post="{{ action }}" hx-target="#toast-area" hx-swap="beforeend">
+<form class="outcome-form" hx-post="{{ action }}" data-live hx-target="#toast-area" hx-swap="beforeend">
     {% if row.outcome %}
     {{ status_badge(row.outcome) }}
     <span class="dim">{{ row.outcome_at | format_dt }}</span>
@@ -137,7 +137,7 @@
 {% macro start_form(card, label="Start") -%}
 {# Start a StartCard's strategy: disabled with the reason it can't start here, and in
    live mode behind a confirm naming the real capital. #}
-<form hx-post="/api/strategies/start" hx-target="#toast-area" hx-swap="beforeend"
+<form hx-post="/api/strategies/start" data-live hx-target="#toast-area" hx-swap="beforeend"
       {%- if card.confirm %} hx-confirm="{{ card.confirm }}" data-confirm-title="Start {{ card.strategy.name }}?" data-confirm-ok="Start"{% endif %}>
     <input type="hidden" name="strategy_name" value="{{ card.strategy.name }}">
     <button type="submit" class="btn-sm"{% if card.blocked %} disabled title="{{ card.blocked }}"{% endif %}>{{ label }}</button>

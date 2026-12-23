@@ -10,8 +10,13 @@ from printer.brokers.names import BrokerName
 from printer.config import LIVE_ALLOCATION_WARNING, Settings, lacks_live_allocation
 from printer.core.strategy import Strategy
 from printer.harnesses.custom.openai_auth import OpenAIAuth
+from printer.harnesses.custom.openai_provider import resolve_context_window, wire_effort
 from printer.support.credentials import HarnessCredentials
-from printer.support.model_config import resolve_session_role
+from printer.support.model_config import (
+    resolve_session_role,
+    resolved_agent_effort,
+    resolved_agent_model,
+)
 from printer.support.paths import codex_auth_path
 from printer.support.types import AgentHarnessType, AgentRole
 
@@ -88,8 +93,8 @@ def sign_ins(
 
 def start_refusal(settings: Settings, strategy: Strategy) -> str | None:
     """Why this instance can't run *strategy* (resolved for the trading mode): a market
-    whose broker has no credentials, or no capital allocation in live mode. None when
-    it can."""
+    whose broker has no credentials, no capital allocation in live mode, or a
+    custom_openai run its harness can't start. None when it can."""
     if missing := unconfigured_broker(settings, strategy.market_types):
         spec, market = missing
         keys = " and ".join(spec.env_keys)
@@ -98,6 +103,30 @@ def start_refusal(settings: Settings, strategy: Strategy) -> str | None:
         )
     if lacks_live_allocation(settings, strategy):
         return LIVE_ALLOCATION_WARNING
+    return _custom_openai_refusal(settings, strategy)
+
+
+def _custom_openai_refusal(settings: Settings, strategy: Strategy) -> str | None:
+    """Why *strategy*'s agent, or a role its sessions run, can't run on custom_openai: an
+    effort the harness can't send, or a model with no known context window. None when
+    each can."""
+    cfg, models = settings.custom_openai, settings.models
+    agent = (
+        strategy.harness,
+        resolved_agent_model(strategy.model, strategy.harness, models),
+        resolved_agent_effort(strategy.effort, strategy.harness, models),
+    )
+    roles = (
+        resolve_session_role(role, strategy.harness, defaults=models, strategy_roles=strategy.roles)
+        for role in (*_SESSION_ROLES, *_DREAM_ROLES, AgentRole.LIGHT_DREAMER)
+    )
+    for harness, model, effort in (agent, *roles):
+        if harness is AgentHarnessType.CUSTOM_OPENAI:
+            try:
+                wire_effort(effort, cfg.base_url)
+                resolve_context_window(model, cfg.base_url, cfg.context_window)
+            except ValueError as e:
+                return str(e)
     return None
 
 

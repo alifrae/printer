@@ -8,6 +8,7 @@ import pytest
 import structlog
 
 from printer.agents.background.ops_monitor import (
+    PRIOR_FINDINGS_WINDOW,
     OpsFinding,
     OpsReport,
     _build_finding_body,
@@ -626,7 +627,7 @@ class TestFormatTriagedFindings:
 
 class TestFormatOutcomeSummary:
     def test_empty(self) -> None:
-        assert _format_outcome_summary([]) == "No findings on record from prior reviews."
+        assert _format_outcome_summary([]) == "No open or recent findings from prior reviews."
 
     def test_counts_each_outcome(self) -> None:
         rows = [
@@ -636,7 +637,7 @@ class TestFormatOutcomeSummary:
             {**_triaged_row("d", "resolved"), "outcome": None},
         ]
         assert _format_outcome_summary(rows) == (  # type: ignore[arg-type]
-            "Operator outcomes on the 4 findings still on record: 1 resolved, 2 dismissed, 1 open."
+            "Operator outcomes on 4 findings: 1 resolved, 2 dismissed, 1 open."
         )
 
 
@@ -785,7 +786,7 @@ class TestOpsTracking:
         assert info["evidence"] is None
 
     async def test_get_ops_findings_since_filter(self, tracking_store: TrackingStore) -> None:
-        """Findings with created_at < since are excluded."""
+        """An open finding is kept whatever its age."""
         await seed_ops_run(tracking_store, "run-since", datetime(2026, 1, 1, tzinfo=UTC))
         await tracking_store.create_ops_findings_batch(
             [
@@ -813,7 +814,7 @@ class TestOpsTracking:
         rows = await tracking_store.get_ops_findings(since=datetime(2026, 4, 1, tzinfo=UTC))
         ids = {r["id"] for r in rows}
         assert "fnew" in ids
-        assert "fold" not in ids
+        assert "fold" in ids
 
     async def test_get_single_finding(self, tracking_store: TrackingStore) -> None:
         await seed_ops_run(tracking_store, "run7", datetime(2026, 1, 1, tzinfo=UTC))
@@ -1271,7 +1272,7 @@ class TestUserPromptWithData:
         assert "s1" in prompt
 
     async def test_prompt_includes_recurring_issues(self, tracking_store: TrackingStore) -> None:
-        """User prompt groups recurring issues from the last 14 days."""
+        """User prompt groups recurring issues from the last 30 days."""
         await seed_ops_run(tracking_store, "run-prev", datetime(2026, 1, 1, tzinfo=UTC))
         await tracking_store.create_ops_findings_batch(
             [
@@ -1286,8 +1287,8 @@ class TestUserPromptWithData:
             ]
         )
         prompt = await _build_user_prompt(tracking_store, datetime(2026, 1, 1, tzinfo=UTC))
-        assert "## Prior Findings (last 30 days)" in prompt
-        assert "1 finding still on record: 0 resolved, 0 dismissed, 1 open." in prompt
+        assert "## Prior Findings\n" in prompt
+        assert "Operator outcomes on 1 finding: 0 resolved, 0 dismissed, 1 open." in prompt
         assert "### Open" in prompt
         assert "agent_behavior" in prompt
         assert "example-crypto-trader" in prompt
@@ -1313,7 +1314,7 @@ class TestUserPromptWithData:
             "donefind", OperatorOutcome.RESOLVED, note="fixed: Lock around emit, 1234abc"
         )
         prompt = await _build_user_prompt(tracking_store, datetime(2026, 1, 1, tzinfo=UTC))
-        assert "2 findings still on record: 1 resolved, 0 dismissed, 1 open." in prompt
+        assert "Operator outcomes on 2 findings: 1 resolved, 0 dismissed, 1 open." in prompt
         open_section = prompt.split("### Open")[1].split("### Triaged")[0]
         triaged_section = prompt.split("### Triaged by the operator")[1].split("---")[0]
         assert "[tool_usage] strategy=example-stock-trader: 1 finding" in open_section
@@ -1324,91 +1325,98 @@ class TestUserPromptWithData:
         assert "Subagent burns" not in triaged_section
 
 
-class TestOpsCleanup:
-    async def test_cleanup_deletes_old_runs_and_findings(
+class TestPriorFindingsWindow:
+    """Every finding is kept; the prompt carries open ones and those raised or triaged
+    within the window."""
+
+    async def test_review_keeps_runs_and_findings_older_than_the_window(
         self, tracking_store: TrackingStore
     ) -> None:
-        """Runs and findings older than retention period are deleted."""
-        # Create an old run (40 days ago) with findings
-        await seed_ops_run(tracking_store, "old-run", datetime(2026, 2, 1, tzinfo=UTC))
-        await complete_seeded_ops_run(
-            tracking_store,
-            "old-run",
-            status=AgentRunStatus.COMPLETED,
-            assessment="Old review",
-            duration_ms=1000,
-            prompt="test",
+        long_ago = datetime.now(UTC) - PRIOR_FINDINGS_WINDOW * 10
+        await seed_ops_run(tracking_store, "old-run", long_ago, status=AgentRunStatus.COMPLETED)
+        await seed_ops_finding(tracking_store, "oldfind1", run_id="old-run")
+        await tracking_store.set_ops_finding_outcome(
+            "oldfind1", OperatorOutcome.RESOLVED, note="fixed: retry on 503"
         )
-        # Backdate the agent_runs created_at to make it "old"
         await tracking_store._conn.execute(
-            "UPDATE agent_runs SET created_at = '2026-02-01T00:00:00' WHERE id = 'old-run'"
+            "UPDATE agent_runs SET created_at = ? WHERE id = 'old-run'", (long_ago.isoformat(),)
         )
-        await tracking_store.create_ops_findings_batch(
-            [
-                {
-                    "id": "fold1",
-                    "ops_run_id": "old-run",
-                    "severity": "warning",
-                    "category": "test",
-                    "finding": "Old finding",
-                },
-            ]
-        )
-        # Backdate findings too
         await tracking_store._conn.execute(
-            "UPDATE ops_findings SET created_at = '2026-02-01T00:00:00' "
-            "WHERE ops_run_id = 'old-run'"
+            "UPDATE ops_findings SET created_at = ?, outcome_at = ? WHERE id = 'oldfind1'",
+            (long_ago.isoformat(), long_ago.isoformat()),
+        )
+        await tracking_store.log_tool_call(
+            None, "query_database", "{}", 5, role=AgentRole.OPS_MONITOR, run_id="old-run"
+        )
+        mock_harness = harness_mock(model="test", effort="low")
+        mock_harness.run = AsyncMock(
+            return_value=AgentResult(output="", structured_output=OpsReport(assessment="ok"))
         )
 
-        # Create a recent run with findings
-        await seed_ops_run(tracking_store, "new-run", datetime(2026, 4, 5, tzinfo=UTC))
-        await complete_seeded_ops_run(
-            tracking_store,
-            "new-run",
-            status=AgentRunStatus.COMPLETED,
-            assessment="Recent review",
-            duration_ms=1000,
-            prompt="test",
-        )
-        await tracking_store.create_ops_findings_batch(
-            [
-                {
-                    "id": "fnew1",
-                    "ops_run_id": "new-run",
-                    "severity": "info",
-                    "category": "test",
-                    "finding": "Recent finding",
-                },
-            ]
-        )
-
-        # Each run's tool calls, as the audit middleware logs them (no cycle)
-        for run_id in ("old-run", "new-run"):
-            await tracking_store.log_tool_call(
-                None, "query_database", "{}", 5, role=AgentRole.OPS_MONITOR, run_id=run_id
+        with patch(
+            "printer.agents.background.ops_monitor._create_ops_harness", return_value=mock_harness
+        ):
+            await maybe_ops_review(
+                store=tracking_store,
+                settings=Settings(
+                    models=RoleDefaults(ops=RoleConfig(harness=AgentHarnessType.NOOP))
+                ),
+                alert_manager=AlertManager(None),
+                run_context_registry=RunContextRegistry(),
+                mcp_http_url="http://localhost:8080/mcp",
+                harness=AgentHarnessType.NOOP,
+                log=structlog.get_logger(),
             )
 
-        # Cleanup with 30-day retention
-        deleted = await tracking_store.cleanup_old_ops_data(retention_days=30)
-        assert deleted == 1
+        assert await tracking_store.count_ops_runs() == 2
+        assert await tracking_store.get_ops_run("old-run") is not None
+        (kept,) = await tracking_store.get_ops_run_findings("old-run")
+        assert (kept["outcome"], kept["outcome_note"]) == ("resolved", "fixed: retry on 503")
+        assert await tracking_store._count(
+            "SELECT COUNT(*) FROM tool_calls WHERE run_id = 'old-run'"
+        )
+        assert "oldfind1" not in mock_harness.run.call_args.kwargs["prompt"]
 
-        # Old run, its findings and its tool calls are gone
-        assert await tracking_store.get_ops_run("old-run") is None
-        assert await tracking_store.get_ops_run_findings("old-run") == []
-        cursor = await tracking_store._conn.execute("SELECT run_id FROM tool_calls")
-        assert [row["run_id"] for row in await cursor.fetchall()] == ["new-run"]
-
-        # Recent run and its findings are preserved
-        assert await tracking_store.get_ops_run("new-run") is not None
-        findings = await tracking_store.get_ops_run_findings("new-run")
-        assert len(findings) == 1
-
-    async def test_cleanup_returns_zero_when_nothing_to_delete(
+    async def test_prompt_carries_open_findings_and_those_raised_or_triaged_lately(
         self, tracking_store: TrackingStore
     ) -> None:
-        """Cleanup returns 0 when no old data exists."""
-        deleted = await tracking_store.cleanup_old_ops_data()
-        assert deleted == 0
+        now = datetime.now(UTC)
+        inside = (now - PRIOR_FINDINGS_WINDOW + timedelta(days=1)).isoformat()
+        outside = (now - PRIOR_FINDINGS_WINDOW - timedelta(days=1)).isoformat()
+        rows = {
+            "recent01": ("Raised lately, open", None, now.isoformat(), None),
+            "oldopen1": ("Raised long ago, open", None, outside, None),
+            "olddism1": (
+                "Raised long ago, dismissed then",
+                OperatorOutcome.DISMISSED,
+                outside,
+                outside,
+            ),
+            "lateres1": (
+                "Raised long ago, resolved lately",
+                OperatorOutcome.RESOLVED,
+                outside,
+                inside,
+            ),
+        }
+        for fid, (text, outcome, created_at, outcome_at) in rows.items():
+            await seed_ops_finding(tracking_store, fid, finding=text)
+            if outcome is not None:
+                await tracking_store.set_ops_finding_outcome(fid, outcome)
+            await tracking_store._conn.execute(
+                "UPDATE ops_findings SET created_at = ?, outcome_at = ? WHERE id = ?",
+                (created_at, outcome_at, fid),
+            )
+
+        prompt = await _build_user_prompt(tracking_store, None)
+
+        assert "### Triaged by the operator (last 30 days)" in prompt
+        assert "Operator outcomes on 3 findings: 1 resolved, 0 dismissed, 2 open." in prompt
+        assert "Raised lately, open" in prompt
+        assert "Raised long ago, open" in prompt
+        assert "Raised long ago, resolved lately" in prompt
+        assert "Raised long ago, dismissed then" not in prompt
+        assert (await tracking_store.count_ops_findings()).total == 4
 
 
 class TestSchemaInjection:
