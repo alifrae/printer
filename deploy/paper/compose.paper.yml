@@ -1,0 +1,43 @@
+# Overlay on docker-compose.yml for a paper-only instance on a private network.
+# The image is built by CI and loaded on the host; compose never builds it here.
+# Values in the mounted env file override `environment`, so keep secrets and
+# TRADING_MODE there and policy here.
+services:
+  printer:
+    image: printer-paper:${PRINTER_TAG:?set PRINTER_TAG to the image tag to run}
+    pull_policy: never
+    container_name: printer-paper
+    entrypoint: ["/app/.venv/bin/python", "-I", "/etc/printer/paper-only-entrypoint.py"]
+    ports: !override
+      - "127.0.0.1:${PRINTER_PORT:-8097}:8080"
+    volumes: !override
+      - printer-data:/home/printer/.printer
+      - type: bind
+        source: ${PRINTER_ENV_FILE:-/var/lib/printer-paper-config/.env}
+        target: /etc/printer/env
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./paper-only-entrypoint.py
+        target: /etc/printer/paper-only-entrypoint.py
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      PYTHON_CPU_COUNT: "2"
+      # EUR 2,000 at the fixed rate 1 EUR = 1.0707 USD, across every session.
+      PORTFOLIO_RISK__MAX_TOTAL_EXPOSURE: "2141.40"
+      # Journal reviews on; the per-cycle memory pass and the ops monitor off to
+      # spare the subscription.
+      DREAMER_ENABLED: "true"
+      LIGHT_DREAM_ENABLED: "false"
+      OPS_MONITOR_ENABLED: "false"
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 4G
+        reservations:
+          cpus: "0.5"
+          memory: 1G

@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# `printer ctl` against the local paper instance, with no password prompt. The API
+# token comes from the protected env file and reaches the client through its
+# environment, never a command line. The client runs as the container's root, whose
+# environment the agents (user `printer`) can't read.
+set -euo pipefail
+
+env_file=${PRINTER_ENV_FILE:-/var/lib/printer-paper-config/.env}
+container=${PRINTER_CONTAINER:-printer-paper}
+
+fail() {
+  echo "printerctl: $*" >&2
+  exit 1
+}
+
+[[ -f $env_file ]] || fail "$env_file not found"
+[[ $(stat -c %a "$env_file") == *00 ]] || fail "$env_file is readable by others; chmod 600 it"
+
+token=$(sed -n 's/^PRINTER_API_TOKEN=//p' "$env_file" | tail -n 1)
+token=${token%$'\r'}
+token=${token#[\"\']}
+token=${token%[\"\']}
+[[ -n $token ]] || fail "PRINTER_API_TOKEN is not set in $env_file"
+
+PRINTER_API_TOKEN=$token exec docker exec -i -e PRINTER_API_TOKEN "$container" \
+  /app/.venv/bin/printer ctl --url http://127.0.0.1:8080 "$@"

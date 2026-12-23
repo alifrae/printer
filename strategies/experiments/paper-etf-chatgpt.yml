@@ -1,0 +1,8 @@
+# paper-etf on the ChatGPT plan sign-in, for a manual switch of provider.
+name: paper-etf-chatgpt
+extends: paper-etf
+harness: custom_openai
+model: gpt-6.2-sol
+roles:
+  dreamer:
+    model: gpt-6.2-sol

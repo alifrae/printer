@@ -1,0 +1,8 @@
+# research-desk on the ChatGPT plan sign-in, for a manual switch of provider.
+name: research-desk-chatgpt
+extends: research-desk
+harness: custom_openai
+model: gpt-6.2-sol
+roles:
+  dreamer:
+    model: gpt-6.2-sol

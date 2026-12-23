@@ -1,0 +1,23 @@
+# Forward paper test of an autonomous, slow, long-only ETF portfolio. It inherits the
+# mandate and position limits of example-etf-portfolio. PORTFOLIO_RISK__MAX_TOTAL_EXPOSURE
+# bounds it together with every other session.
+name: paper-etf
+extends: example-etf-portfolio
+description: Forward paper test; long-only broad ETFs within EUR 2,000
+model: claude-sonnet-5-5
+# EUR 2,000 at the fixed rate 1 EUR = 1.0707 USD (ECB reference, 2026-12-21).
+capital_allocation: 2141.40
+risk:
+  max_exposure: 2141.40
+  max_drawdown: 0.15
+overrides:
+  live:
+    # Never intended for live: no order fits this limit.
+    risk:
+      max_order_value: 1
+additional_disabled_subagents: [".*"]
+max_mcp_calls_per_cycle: 60
+roles:
+  dreamer:
+    model: claude-sonnet-5-5
+    effort: medium
