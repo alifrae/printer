@@ -5,6 +5,8 @@ name: paper-etf
 extends: example-etf-portfolio
 description: Forward paper test; long-only broad ETFs within EUR 2,000
 model: claude-sonnet-5-5
+# MSCI World, the index a euro investor would most likely hold instead.
+benchmark: URTH
 # EUR 2,000 at the fixed rate 1 EUR = 1.0707 USD (ECB reference, 2026-12-21).
 capital_allocation: 2141.40
 risk:
