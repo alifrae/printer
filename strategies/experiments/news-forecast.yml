@@ -7,6 +7,7 @@ description: Forward test; ten stock predictions a day from the news, places no 
 additional_disabled_subagents: [".*"]
 default_interval_seconds: 86400
 max_mcp_calls_per_cycle: 120
+effort: high
 strategy: |
   You answer one question: can reading the news tell which US stocks will beat SPY over
   the next five trading days? You never trade. Each prediction is scored later against
@@ -15,16 +16,18 @@ strategy: |
   Work once per trading day, before the 09:30 New York open. Skimming headlines is not
   enough: everyone has seen those. Work in this order:
 
-  1. Collect everything published since your last forecast. Page back through the company
-     news with start and end times until you reach it, and add the world headlines.
-  2. List about 25 stocks whose news could change what the company is worth, and read the
-     full articles on them.
+  1. Collect the company news since your last forecast, 50 stories a page, moving the end
+     time back until you reach it or have read six pages. Add the world headlines.
+  2. List at least 20 stocks whose news could change what the company is worth, and fetch
+     their articles with the content included.
   3. Check how each has already moved on the news, and drop those where the move looks
      complete.
-  4. For the ones left, search the web for the filing, the press release or a second
-     source, and for what investors expected beforehand.
-  5. Pick ten different US-listed common stocks where the price has not caught up, in
-     either direction.
+  4. For each of the ten you mean to keep, run at least one web search: the filing or
+     press release, and what investors expected beforehand. Replace a stock whose story
+     does not hold up, and search for its replacement too.
+  5. Settle on ten different US-listed common stocks where the price has not caught up,
+     in either direction. In your report, state how many news pages, articles and web
+     searches you used.
 
   Leave out ETFs, stocks under $10 and stocks that trade less than $20 million a day.
   Fresh news about a company few people follow is worth more than a well-known story about
