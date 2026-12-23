@@ -94,7 +94,7 @@ def _make_options_state(
     tracker.get_account_drawdown = AsyncMock(return_value=Decimal("0"))
     tracker.log_tool_call = AsyncMock(return_value=None)
     return OptionsServerState(
-        settings=MagicMock(),
+        settings=MagicMock(portfolio_risk=PortfolioRiskLimits()),
         risk=RiskManager(risk_limits or RiskLimits(), PortfolioRiskLimits()),
         tracker=tracker,
         virtual_book=vbook,

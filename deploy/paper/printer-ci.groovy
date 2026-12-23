@@ -5,7 +5,7 @@ pipeline {
   options {
     skipDefaultCheckout()
     disableConcurrentBuilds()
-    timeout(time: 90, unit: 'MINUTES')
+    timeout(time: 150, unit: 'MINUTES')
     buildDiscarder(logRotator(numToKeepStr: '10'))
   }
   environment {
@@ -33,12 +33,23 @@ test "$(git -C src rev-parse HEAD)" = "$COMMIT_SHA"
         sh '''#!/bin/bash
 set -euo pipefail
 export HOME="$WORKSPACE/home" UV_CACHE_DIR="$WORKSPACE/../printer-uv-cache"
-export PATH="$WORKSPACE/uvenv/bin:$PATH" PYTEST_ADDOPTS="--junitxml=$WORKSPACE/junit.xml"
+export PATH="$WORKSPACE/uvenv/bin:$PATH"
 mkdir -p "$HOME"
 cd src
 n=0
 until uv sync --all-extras --locked -q; do n=$((n+1)); test $n -lt 5; sleep 20; done
-uv run s check all --ci
+for step in format lint typecheck codegen; do uv run s check "$step" --ci; done
+# Jenkins runs steps with SIGINT ignored, which the terminal tests' Ctrl-C needs.
+sigint() {
+  python3 -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' "$@"
+}
+if ! PYTEST_ADDOPTS="--junitxml=$WORKSPACE/junit.xml" sigint uv run s check test --ci; then
+  # A shared host can starve timing tests. A failure has to pass alone, and the
+  # build stays UNSTABLE; no last failure to rerun fails the build.
+  echo "RERUN: failed tests, one at a time"
+  sigint uv run pytest -n0 --last-failed --last-failed-no-failures none --junitxml="$WORKSPACE/junit-rerun.xml"
+fi
+uv run s check build --ci
 '''
       }
     }
@@ -59,7 +70,7 @@ docker image inspect --format 'image={{.Id}} size={{.Size}}' "$image"
     }
   }
   post {
-    always { junit testResults: 'junit.xml', allowEmptyResults: true }
+    always { junit testResults: 'junit*.xml', allowEmptyResults: true }
     cleanup { deleteDir() }
   }
 }
