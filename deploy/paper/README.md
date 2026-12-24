@@ -16,6 +16,25 @@ Paper trading only, subscription sign-ins only, long only, at most EUR 2,000 (fi
   machine is shared and some tests hold a time limit.
 - **Operator commands:** `install -m 0755 deploy/paper/printerctl ~/.local/bin/`.
 
+## Open the dashboard without typing a password
+
+On a trusted laptop with the Printer checkout, its locked dependencies, Google Chrome,
+Tailscale, and SSH access to the paper host as the owner of the protected configuration:
+
+    uv run --locked python deploy/paper/open-dashboard.py user@paper-host
+
+The helper finds the single private HTTPS Tailscale Serve route to the paper dashboard.
+Over SSH, it exchanges the protected API credential for a signed session cookie using
+the existing dashboard authentication endpoint. It never writes the credential or
+cookie to a file, prints it locally, or changes the server. It opens a separate,
+temporary Chrome window; close it to discard the local browser session. Use
+`--channel chromium` if Playwright's Chromium is installed instead.
+
+Keep the application password and API token configured. Container agents can reach
+the dashboard, so making the server itself passwordless would give them operator
+access. The helper refuses a Funnel route and needs no server restart or new public port.
+It is intended for a trusted operator laptop, not for autonomous agents.
+
 ## Research
 
 `research-desk` (Claude) and `research-desk-chatgpt` (ChatGPT plan) look for ideas on their
