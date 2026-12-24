@@ -69,6 +69,7 @@ from tests.helpers import (
     make_news_article,
     make_services,
     make_settings,
+    make_strategy,
     mcp_client_roundtrip,
     production_mcp,
     record_agent_run,
@@ -405,6 +406,7 @@ def _watcher_config(spec: WatcherSpec, **overrides: Any) -> WatcherConfig:
         "harness": AsyncMock(),
         "advisor_harness": NoOpHarness(),
         "optimizer_harness": NoOpHarness(),
+        "strategy": make_strategy(),
     }
     return WatcherConfig(spec=spec, **(fields | overrides))
 
@@ -3909,12 +3911,44 @@ class TestFeedLoopCursor:
         # The first poll read past the newer-stamped article before the late one appeared.
         assert cursors == ["1", "2"]
         late_stamp = (start - timedelta(seconds=240)).isoformat()
-        fired = session.feed_fire_ctx
+        fired = session.fire_ctx
         assert fired is not None
         assert fired.trigger_reason == (
             f'alpaca_news:Benzinga {late_stamp}: "Market rallies on Fed news"'
         )
         store.trigger_watcher.assert_awaited_once()
+
+
+class TestCommitFire:
+    async def test_the_first_fire_stands_and_a_stop_writes_nothing(self) -> None:
+        """Two loops firing at once both write the row, and the first one's wake
+        stands; a later fire, or one after a stop, writes nothing and sets nothing."""
+        writes: list[str] = []
+        release = asyncio.Event()
+
+        async def trigger_watcher(_watcher_id: str, reason: str) -> None:
+            writes.append(reason)
+            await release.wait()
+
+        store = MagicMock(trigger_watcher=trigger_watcher)
+        session = _watcher_session(store)
+        fires = [
+            asyncio.create_task(session._commit_fire(label=r, reason=r, summary=r))
+            for r in ("first", "second")
+        ]
+        while len(writes) < 2:
+            await asyncio.sleep(0)
+        release.set()
+
+        assert await asyncio.gather(*fires) == [True, True]
+        assert session.fire_ctx is not None and session.fire_ctx.trigger_reason == "first"
+        assert not await session._commit_fire(label="late", reason="late", summary="late")
+        stop = asyncio.Event()
+        stop.set()
+        stopped = _watcher_session(store, stop_requested=stop)
+        assert not await stopped._commit_fire(label="s", reason="stopped", summary="s")
+        assert writes == ["first", "second"]
+        assert stopped.fire_ctx is None and not stopped.fire_event.is_set()
 
 
 class TestFeedTriggerSetup:
@@ -3972,6 +4006,17 @@ class TestWatcherSpecModel:
         """Watchers can monitor news/events without specific symbols."""
         spec = WatcherSpec(prompt="Watch for Fed announcements", symbols=[], baseline="No news")
         assert spec.symbols == []
+
+    def test_script_seconds_bounds(self) -> None:
+        def spec(**script_seconds: int) -> WatcherSpec:
+            return WatcherSpec(prompt="", symbols=[], baseline="", script="w.py", **script_seconds)
+
+        assert spec().script_seconds == 300
+        assert spec(script_seconds=30).script_seconds == 30
+        assert spec(script_seconds=21600).script_seconds == 21600
+        for out_of_bounds in (29, 21601):
+            with pytest.raises(ValidationError):
+                spec(script_seconds=out_of_bounds)
 
 
 # ── WatcherStatus enum ───────────────────────────────────────────────────────

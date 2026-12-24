@@ -167,15 +167,15 @@ class TypedTools:
             return None
 
     async def cancel_all_orders(self) -> CancelAllStatus:
-        """Cancel all of your open orders.
+        """Cancel all of your open orders, spread orders whole.
 
         Returns status 'canceled' when everything canceled, 'partial' otherwise.
-        count = orders canceled; failed_order_ids = cancels the broker rejected;
-        not_final_order_ids = cancels accepted but still finalizing — those orders
-        are still live; filled_order_ids = orders that filled before the cancel
-        landed (the fills stand); skipped_spread_order_ids = multi-leg spread
-        legs, which can't be canceled individually and are left open (day
-        time-in-force — they expire at market close).
+        Each spread leg counts as an order. count = orders canceled;
+        failed_order_ids = cancels the broker refused or never answered — those
+        orders may still be live, so cancel them again; not_final_order_ids =
+        cancels accepted but still finalizing — those orders are still live;
+        filled_order_ids = orders that filled before the cancel landed (the fills
+        stand).
         """
         args: dict[str, Any] = {}
         return await self._ctx.call_tool(
@@ -199,7 +199,8 @@ class TypedTools:
         status, or a fill that landed before the cancel, comes with a warning. Canceling one leg of
         a bracket/OCO group cancels the others at the broker; linked_orders lists
         them with the status read back after this cancel — one still showing open
-        hasn't finalized yet.
+        hasn't finalized yet. A spread order cancels whole, by its ID or any leg's;
+        linked_orders lists its legs.
 
         Parameters:
             order_id: The order ID to cancel
@@ -3525,9 +3526,11 @@ class TypedTools:
     ) -> Order:
         """Place a stock order.
 
-        Sells reduce or close an existing long position. Selling beyond your held
-        quantity opens a short position only when your strategy's risk limits say
-        short selling is enabled; otherwise it is rejected.
+        Sells reduce or close an existing long position. When your strategy's risk
+        limits enable short selling, a sell with no shares held opens a short;
+        otherwise a sell beyond your holding is rejected. One order can't cross zero:
+        to flip long to short or short to long, close first, then open the other
+        side with a second order.
 
         For bracket orders (automatic take-profit + stop-loss), set order_class
         to "bracket" and provide both take_profit_limit_price and stop_loss_stop_price.

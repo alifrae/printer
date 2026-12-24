@@ -47,6 +47,7 @@ class AgentRole(StrEnum):
     AGENT = "agent"
     SCRIPT_AGENT = "script_agent"
     HOOK = "hook"
+    WATCH_SCRIPT = "watch_script"
     WATCHER = "watcher"
     ADVISOR = "advisor"
     OPTIMIZER = "optimizer"

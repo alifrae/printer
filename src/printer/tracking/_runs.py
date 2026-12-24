@@ -375,16 +375,21 @@ class RunsMixin(TrackingStoreBase):
         if run_id is None:
             run_id = generate_id()
         started_at = _now()
-        await self.start_agent_run(
-            run_id=run_id,
-            agent_type=agent_type,
-            session_id=session_id,
-            cycle_id=cycle_id,
-            started_at=started_at,
-            prompt=prompt,
-            parent_run_id=parent_run_id,
-            run_model=run_model,
-        )
+        try:
+            await self.start_agent_run(
+                run_id=run_id,
+                agent_type=agent_type,
+                session_id=session_id,
+                cycle_id=cycle_id,
+                started_at=started_at,
+                prompt=prompt,
+                parent_run_id=parent_run_id,
+                run_model=run_model,
+            )
+        except asyncio.CancelledError:
+            # A cancel on the insert's COMMIT still lands the row; close it if so.
+            await self.complete_agent_run(run_id, status=AgentRunStatus.CANCELLED, ended_at=_now())
+            raise
         writer = EventWriter(self, run_id, role=agent_type)  # type: ignore[arg-type]
         handle = AgentRunHandle(id=run_id, writer=writer)
         try:

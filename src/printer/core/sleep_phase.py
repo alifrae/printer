@@ -260,6 +260,7 @@ async def _sleep_watched(
         harness=deps.harnesses.watcher,
         advisor_harness=deps.harnesses.advisor,
         optimizer_harness=deps.harnesses.optimizer,
+        strategy=deps.strategy,
         initial_summary=initial_summary,
         initial_summary_timestamp=initial_summary_timestamp,
         poll_anchor=poll_anchor,

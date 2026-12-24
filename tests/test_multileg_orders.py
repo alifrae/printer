@@ -1957,7 +1957,7 @@ class TestWorkingSpreadReservesMaxLoss:
         assert str(refused.value) == (
             "Risk check failed: Total exposure $5205.00 would exceed max_exposure $5200.00 "
             "(includes $200.00 reserved for the max loss of your working spread orders "
-            "until they fill or expire at the close)"
+            "— cancel any you no longer want, to free room)"
         )
 
     async def test_account_symbol_cap_leaves_options_out(
@@ -2107,11 +2107,16 @@ class TestHeldStructureValue:
         assert result.reason == "Total exposure $1470.00 would exceed max_exposure $1000.00"
 
 
-class TestSpreadPositionValue:
-    """A spread's position value reads every option leg on its underlying."""
+class TestOptionPositionValue:
+    """Option legs on one underlying are one position: what is held, what working
+    orders there reserve, and the order."""
 
     _LIMITS = RiskLimits(max_position_value=Decimal("1000"))
-    _REFUSAL = "Position value $1200.00 for SPY would exceed max_position_value $1000.00"
+    _CAP_650 = RiskLimits(max_position_value=Decimal("650"))
+    _SPREAD_NOTE = (
+        "reserved for the max loss of your working spread orders — cancel any you no "
+        "longer want, to free room)"
+    )
 
     @pytest.mark.parametrize("fill", [True, False], ids=["held", "working"])
     async def test_verticals_stack_against_max_position_value(
@@ -2127,7 +2132,72 @@ class TestSpreadPositionValue:
                     await _fill(tracking_store, row.order_id, row.qty, prices[row.symbol])
         with pytest.raises(ToolError) as refused:
             await _place_spread(opts, _call_vertical(600), qty=1, limit_price=3.00)
-        assert str(refused.value) == f"Risk check failed: {self._REFUSAL}"
+        held, note = ("900", "") if fill else ("0", f" (includes $900.00 {self._SPREAD_NOTE}")
+        assert str(refused.value) == (
+            f"Risk check failed: Position value $1200.00 for SPY options, ${held}.00 held and "
+            f"$300.00 for this order, would exceed max_position_value $1000.00{note}"
+        )
+
+    async def test_single_legs_stack_and_a_spread_fits_beside_one(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        """A $93 leg fits a $150 cap and a $141 leg beside it doesn't; a spread
+        risking $1 does."""
+        opts, _ = await _reserving_states(
+            tracking_store, RiskLimits(max_position_value=Decimal("150"))
+        )
+        first = await _limit_order(opts, _occ(605), "buy", 1, 0.93)
+        await _fill(tracking_store, first.id, Decimal("1"), Decimal("0.93"))
+        with pytest.raises(ToolError) as refused:
+            await _limit_order(opts, _occ(600), "buy", 1, 1.41)
+        assert str(refused.value) == (
+            "Risk check failed: Position value $234.00 for SPY options, $93.00 held and "
+            "$141.00 for this order, would exceed max_position_value $150.00"
+        )
+        await _place_spread(opts, _call_vertical(610), qty=1, limit_price=0.01)
+
+    async def test_single_leg_buy_counts_with_a_held_spread(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        opts, _ = await _reserving_states(tracking_store, self._CAP_650)
+        await _vertical_600(opts)
+        rows = await _legs_by_symbol(tracking_store)
+        await _fill(tracking_store, rows[_occ(600)].order_id, Decimal("2"), Decimal("5.00"))
+        await _fill(tracking_store, rows[_occ(605)].order_id, Decimal("2"), Decimal("2.00"))
+        with pytest.raises(ToolError) as refused:
+            await _limit_order(opts, _occ(620), "buy", 1, 1.00)
+        assert str(refused.value) == (
+            "Risk check failed: Position value $700.00 for SPY options, $600.00 held and "
+            "$100.00 for this order, would exceed max_position_value $650.00"
+        )
+        await _limit_order(opts, _occ(620), "buy", 1, 0.50)
+
+    async def test_single_leg_buy_counts_with_the_working_spread(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        opts, _ = await _reserving_states(tracking_store, self._CAP_650)
+        await _vertical_600(opts)
+        with pytest.raises(ToolError) as refused:
+            await _limit_order(opts, _occ(600), "buy", 1, 1.00)
+        assert str(refused.value) == (
+            "Risk check failed: Position value $700.00 for SPY options, $0.00 held and "
+            "$100.00 for this order, would exceed max_position_value $650.00 (includes "
+            f"$600.00 {self._SPREAD_NOTE}"
+        )
+
+    async def test_spread_counts_a_working_single_leg_buy(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        opts, _ = await _reserving_states(tracking_store, self._CAP_650)
+        await _limit_order(opts, _occ(620), "buy", 1, 1.00)
+        with pytest.raises(ToolError) as refused:
+            await _vertical_600(opts)
+        assert str(refused.value) == (
+            "Risk check failed: Position value $700.00 for SPY options, $0.00 held and "
+            "$600.00 for this order, would exceed max_position_value $650.00 (includes "
+            "$100.00 reserved by your unfilled buy orders — cancel any you no longer want, "
+            "to free room)"
+        )
 
     def test_other_underlyings_and_stock_are_left_out(self) -> None:
         risk = RiskManager(self._LIMITS, PortfolioRiskLimits())
@@ -2288,8 +2358,8 @@ class TestRepricingAWorkingSpread:
             )
         assert str(refused.value) == (
             f"Order {long_leg.order_id} is one leg of a spread order, which can't be "
-            "replaced or canceled: it works until it fills or expires at the close, "
-            "reserving the max loss of its unfilled part."
+            "re-priced: cancel_order on it cancels the whole spread, then place the spread "
+            "again at the new price."
         )
         opts.broker.replace_order.assert_not_awaited()
         assert await tracking_store.get_pending_buy_notional_by_symbol(_RESERVE_SID) == {
@@ -2308,7 +2378,7 @@ class TestWorkingSpreadRefusalReason:
         assert str(refused.value) == (
             "Risk check failed: Total exposure $1200.00 would exceed max_exposure $1000.00 "
             "(includes $600.00 reserved for the max loss of your working spread orders "
-            "until they fill or expire at the close)"
+            "— cancel any you no longer want, to free room)"
         )
 
     async def test_buys_and_spreads_named_apart(self, tracking_store: TrackingStore) -> None:
@@ -2321,9 +2391,8 @@ class TestWorkingSpreadRefusalReason:
             await _limit_order(stock, "AAPL", "buy", 3, 100.0)
         assert str(refused.value) == (
             "Risk check failed: Total exposure $1100.00 would exceed max_exposure $1000.00 "
-            "(includes $200.00 reserved by your unfilled buy orders — cancel any you no "
-            "longer want, to free room — and $600.00 for the max loss of your working "
-            "spread orders until they fill or expire at the close)"
+            "(includes $200.00 reserved by your unfilled buy orders and $600.00 for the max "
+            "loss of your working spread orders — cancel any you no longer want, to free room)"
         )
 
     async def test_a_replace_names_the_spread_part(self, tracking_store: TrackingStore) -> None:
@@ -2339,7 +2408,7 @@ class TestWorkingSpreadRefusalReason:
         assert str(refused.value) == (
             "Risk check failed: Total exposure $1100.00 would exceed max_exposure $1000.00 "
             "(includes $600.00 reserved for the max loss of your working spread orders "
-            "until they fill or expire at the close)"
+            "— cancel any you no longer want, to free room)"
         )
 
     async def test_buys_alone_read_as_before(self, tracking_store: TrackingStore) -> None:
@@ -2437,17 +2506,6 @@ class TestWorkingSpreadHoldsSlots:
         assert await tracking_store.get_pending_buy_notional_by_symbol(_RESERVE_SID) == {}
         with pytest.raises(ToolError, match="max_positions"):
             await _limit_order(stock, "AAPL", "buy", 1, 100.0)
-
-    async def test_single_leg_buy_on_a_spread_leg_values_its_own_premium(
-        self, tracking_store: TrackingStore
-    ) -> None:
-        """max_position_value values a single-leg buy at premium, so the working
-        spread's $600 max loss on the same contract isn't stacked onto it."""
-        opts, _ = await _reserving_states(
-            tracking_store, RiskLimits(max_position_value=Decimal("650"))
-        )
-        await _vertical_600(opts)
-        await _limit_order(opts, _occ(600), "buy", 1, 1.00)
 
 
 # ── close_position_impl: mleg legs are skipped from cancel ─────────────────

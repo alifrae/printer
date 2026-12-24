@@ -559,8 +559,8 @@ def _build_run_context(
         soft_deadline=warn_deadline(budgets.timeout_seconds),
         # Shared with every delegate context via replace — one budget for
         # the whole run tree, with the tail reserved for this bearer.
-        # Scripted runs get an inert ledger: the middleware exempts them from
-        # counting, so an enforced one would persist misleading zeros.
+        # Scripted runs get an inert ledger, which the middleware neither counts
+        # nor refuses: their call volume is by construction.
         tool_budget=ToolBudget()
         if harness.harness_type is AgentHarnessType.SCRIPTED
         else ToolBudget.for_run(

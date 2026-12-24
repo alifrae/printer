@@ -70,8 +70,7 @@ class NewsCheckedBuy(Script):
         )
         why = check.reason if check is not None else "The news check got no answer."
         return _report(
-            f"Bought ${self.cfg.amount} of {self.cfg.symbol}: order {order.id}, "
-            f"{order.status}. {why}",
+            f"Placed a ${self.cfg.amount} {self.cfg.symbol} buy: order {order.id}. {why}",
             due,
         )
 

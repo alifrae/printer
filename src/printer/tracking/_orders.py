@@ -45,12 +45,30 @@ def _row_reserve_price(row: Any) -> Decimal | None:
     )
 
 
-def _sum_pending_qty(rows: Iterable[Any]) -> Decimal:
-    """Sum remaining unfilled qty for one side, collapsing OCO/bracket legs.
+# Working rows with what their parent has filled, for _sum_pending_qty.
+_PENDING_ROWS_SQL = (
+    "SELECT o.order_id, o.symbol, o.side, o.qty, o.filled_qty, o.parent_order_id, "
+    "p.side AS parent_side, p.filled_qty AS parent_filled "
+    "FROM orders o LEFT JOIN orders p ON p.order_id = o.parent_order_id "
+)
 
-    Rows must carry ``order_id``, ``parent_order_id``, ``qty`` and ``filled_qty``.
+
+def _pending_qty(row: Any) -> Decimal:
+    """Unfilled qty a working row can still trade. An exit leg (its parent an
+    entry on the other side) trades only what its entry has filled."""
+    remaining = _remaining_qty(row)
+    if row["parent_side"] is None or row["parent_side"] == row["side"]:
+        return remaining
+    delivered = Decimal(row["parent_filled"]) - Decimal(row["filled_qty"])
+    return max(min(remaining, delivered), ZERO)
+
+
+def _sum_pending_qty(rows: Iterable[Any]) -> Decimal:
+    """Sum ``_pending_qty`` for one side, collapsing OCO/bracket legs.
+
+    Rows must carry the columns ``_PENDING_ROWS_SQL`` selects.
     """
-    return working_qty((r["parent_order_id"], r["order_id"], _remaining_qty(r)) for r in rows)
+    return working_qty((r["parent_order_id"], r["order_id"], _pending_qty(r)) for r in rows)
 
 
 def _orders_where(
@@ -233,18 +251,22 @@ class OrdersMixin(OrderVersionsMixin):
         invalidation: str | None = None,
         replaces_order_id: str | None = None,
         risk_price: Decimal | None = None,
+        filled_qty: Decimal = ZERO,
+        filled_avg_price: Decimal | None = None,
+        total_fees: Decimal = ZERO,
     ) -> None:
-        """Record an order in the orders table."""
+        """Record an order in the orders table, opening at the given fill state."""
         now = _now_iso()
         await self._write(
             "INSERT INTO orders (order_id, client_order_id, session_id, "
-            "strategy_name, symbol, side, qty, filled_qty, status, created_at, updated_at, "
+            "strategy_name, symbol, side, qty, filled_qty, filled_avg_price, total_fees, "
+            "status, created_at, updated_at, "
             "terminal_at, order_type, limit_price, stop_price, trail_percent, "
             "time_in_force, expires_at, extended_hours, "
             "cycle_id, parent_order_id, order_class, spread_group_id, thesis, invalidation, "
             "replaces_order_id, risk_price) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, '0', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?, ?, ?, ?)",
             (
                 order_id,
                 client_order_id,
@@ -253,6 +275,9 @@ class OrdersMixin(OrderVersionsMixin):
                 symbol,
                 side,
                 str(qty),
+                str(filled_qty),
+                _opt_str(filled_avg_price),
+                str(total_fees),
                 status,
                 now,
                 now,
@@ -310,11 +335,14 @@ class OrdersMixin(OrderVersionsMixin):
         return updated > 0
 
     async def reparent_orders(self, parent_order_id: str, new_parent_order_id: str) -> None:
-        """Point every order whose parent is *parent_order_id* at *new_parent_order_id*."""
+        """Point every working order whose parent is *parent_order_id* at
+        *new_parent_order_id*; a finished one keeps the parent it ended under."""
         now = _now_iso()
+        ph, statuses = _in_clause(TERMINAL_ORDER_STATUSES)
         async with self._transaction():
             cursor = await self._conn.execute(
-                "SELECT order_id FROM orders WHERE parent_order_id = ?", (parent_order_id,)
+                f"SELECT order_id FROM orders WHERE parent_order_id = ? AND status NOT IN ({ph})",
+                (parent_order_id, *statuses),
             )
             for row in await cursor.fetchall():
                 await self._update_order(
@@ -380,6 +408,14 @@ class OrdersMixin(OrderVersionsMixin):
         row = await cursor.fetchone()
         return row["session_id"] if row else None
 
+    async def get_spread_legs(self, session_id: str, spread_group_id: str) -> list[OrderLog]:
+        """A session's leg rows of the spread order ``spread_group_id``, oldest first."""
+        cursor = await self._conn.execute(
+            "SELECT * FROM orders WHERE session_id = ? AND spread_group_id = ? ORDER BY created_at",
+            (session_id, spread_group_id),
+        )
+        return [row_to_order(r) for r in await cursor.fetchall()]
+
     async def get_pending_session_orders(self, session_id: str | None = None) -> list[OrderLog]:
         """Get orders with non-terminal statuses for reconciliation."""
         ph, statuses = _in_clause(TERMINAL_ORDER_STATUSES)
@@ -427,7 +463,8 @@ class OrdersMixin(OrderVersionsMixin):
         """Sum unfilled sell qty for pending orders on a symbol.
 
         Mutually exclusive bracket/OCO legs contribute only their max remaining
-        qty — at most one of them fills. Independent sells sum normally.
+        qty — at most one of them fills — and a bracket or OTO exit only what
+        its entry has filled. Independent sells sum normally.
         """
         return await self._get_pending_side_qty(session_id, symbol, "sell")
 
@@ -441,10 +478,8 @@ class OrdersMixin(OrderVersionsMixin):
     async def _get_pending_side_qty(self, session_id: str, symbol: str, side: str) -> Decimal:
         ph, statuses = _in_clause(TERMINAL_ORDER_STATUSES)
         cursor = await self._conn.execute(
-            "SELECT order_id, qty, filled_qty, parent_order_id "
-            "FROM orders "
-            "WHERE session_id = ? AND symbol = ? "
-            f"AND side = ? AND status NOT IN ({ph})",
+            _PENDING_ROWS_SQL + "WHERE o.session_id = ? AND o.symbol = ? "
+            f"AND o.side = ? AND o.status NOT IN ({ph})",
             (session_id, symbol, side, *statuses),
         )
         rows = await cursor.fetchall()
@@ -571,10 +606,8 @@ class OrdersMixin(OrderVersionsMixin):
         """
         ph, statuses = _in_clause(TERMINAL_ORDER_STATUSES)
         cursor = await self._conn.execute(
-            "SELECT order_id, symbol, qty, filled_qty, parent_order_id "
-            "FROM orders "
-            "WHERE session_id = ? "
-            f"AND side = 'sell' AND status NOT IN ({ph})",
+            _PENDING_ROWS_SQL + "WHERE o.session_id = ? AND o.side = 'sell' "
+            f"AND o.status NOT IN ({ph})",
             (session_id, *statuses),
         )
         rows = await cursor.fetchall()

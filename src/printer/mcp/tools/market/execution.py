@@ -5,7 +5,7 @@ import functools
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -188,6 +188,18 @@ class CancelOutcome:
     filled_before_cancel: Decimal | None = None
     # That fill isn't in the book yet — reconciliation books it next pass.
     fill_pending: bool = False
+    # The venue's answer when it refused the cancel (a 422).
+    refusal: str | None = None
+
+    @property
+    def refused(self) -> bool:
+        """Whether the venue refused the cancel of an order still working. A refusal
+        of one already canceling or ended was a cancel racing that end."""
+        return (
+            self.refusal is not None
+            and self.status not in TERMINAL_ORDER_STATUSES
+            and self.status != OrderStatus.PENDING_CANCEL
+        )
 
 
 async def cancel_and_record(
@@ -205,21 +217,67 @@ async def cancel_and_record(
     state lands eventually. A failed read-back leaves the order as it was for
     reconciliation to settle — assuming it canceled would lose a fill that beat it.
 
-    A benign double-cancel (the broker treats a cancel of an already-canceling
-    order as a no-op) is handled in the broker adapter, so this records the
-    order's real post-cancel status either way.
+    A cancel the venue refuses with a 422 is read back too, since an order already
+    canceling or ended draws one: the outcome carries the refusal, and ``refused``
+    says whether the order is still working.
     """
-    canceled = await state_broker(state).cancel_order(order.order_id, symbol=order.symbol)
+    canceled, refusal = await _request_cancel(state, order.order_id, order.symbol, log)
     if canceled is not None:
         pending = await state.virtual_book.record_confirmed_cancel(order, canceled)
         return CancelOutcome(
             "canceled", filled_before_cancel=order.qty - canceled, fill_pending=pending
         )
+    return await _read_back_cancel(state, order, refusal, log)
+
+
+async def cancel_spread_and_record(
+    state: BaseServerState,
+    legs: list[OrderLog],
+    log: structlog.stdlib.BoundLogger,
+) -> list[CancelOutcome]:
+    """Cancel a spread order whole, through its parent (the broker refuses a leg's
+    id), and record each working leg's real status as ``cancel_and_record`` does;
+    the outcomes are in ``legs``' order."""
+    first = legs[0]
+    cancel_id = first.spread_group_id or first.order_id
+    _, refusal = await _request_cancel(state, cancel_id, first.symbol, log)
+
+    async def outcome(leg: OrderLog) -> CancelOutcome:
+        if leg.status in TERMINAL_ORDER_STATUSES:
+            return CancelOutcome(leg.status)
+        return await _read_back_cancel(state, leg, refusal, log)
+
+    return list(await asyncio.gather(*(outcome(leg) for leg in legs)))
+
+
+async def _request_cancel(
+    state: BaseServerState, order_id: str, symbol: str, log: structlog.stdlib.BoundLogger
+) -> tuple[Decimal | None, str | None]:
+    """Send a cancel: the quantity the venue confirms it removed, and its answer
+    when it refused the cancel with a 422."""
     try:
-        return await record_broker_readback(state, order)
+        return await state_broker(state).cancel_order(order_id, symbol=symbol), None
+    except BrokerAPIError as e:
+        if e.status_code != 422:
+            raise
+        refusal = state.format_broker_error(e)
+        log.info("cancel_refused", order_id=order_id, reason=refusal)
+        return None, refusal
+
+
+async def _read_back_cancel(
+    state: BaseServerState,
+    order: OrderLog,
+    refusal: str | None,
+    log: structlog.stdlib.BoundLogger,
+) -> CancelOutcome:
+    """``order``'s outcome after a cancel, read back from the broker."""
+    try:
+        outcome = await record_broker_readback(state, order)
     except Exception as e:
         log.warning("cancel_fill_check_failed", order_id=order.order_id, error=error_text(e))
-        return CancelOutcome(order.status)
+        outcome = CancelOutcome(order.status)
+    return replace(outcome, refusal=refusal)
 
 
 async def record_broker_readback(state: BaseServerState, order: OrderLog) -> CancelOutcome:
@@ -534,8 +592,9 @@ async def _quote_for_check(
     *,
     needed: bool,
 ) -> Decimal | None:
-    """The latest quote's mid-price, when the price *order* is checked at needs one
-    (``RiskManager.needs_quote``).
+    """The side of the latest quote *order* crosses (the ask for a buy, the bid for a
+    sell), when the price it is checked at needs one (``RiskManager.needs_quote``).
+    A one-sided book (thin extended hours) gives the side it quotes.
 
     Returns ``None`` when no quote is needed, and (with a warning logged) on quote
     failure or an empty book — callers handle the no-price path via RiskManager's
@@ -554,11 +613,16 @@ async def _quote_for_check(
             error=error_text(e),
         )
         return None
-    mid = quote.mid_price
-    if mid <= 0:
+    crossed, other = (
+        (quote.ask_price, quote.bid_price)
+        if order.side is OrderSide.BUY
+        else (quote.bid_price, quote.ask_price)
+    )
+    price = crossed if crossed > 0 else other
+    if price <= 0:
         log.warning("price_estimate_empty_quote", symbol=symbol, market=state.market.value)
         return None
-    return mid
+    return price
 
 
 async def place_order_impl(
@@ -686,13 +750,22 @@ async def place_order_impl(
             account_symbol_cap=pctx.account_symbol_cap,
             account_exposure=pctx.account_exposure,
         )
+        error_msg = "Order submission failed"
+        held = next((p.qty for p in rctx.virtual_positions if p.symbol == order_req.symbol), ZERO)
+        closing = held if order_req.side is OrderSide.SELL else -held
+        if ZERO < closing < eff_qty:
+            # The broker refuses an order through zero, in words that don't say so.
+            error_msg += (
+                " (close the position first, then open the other side with a second order: "
+                "one order can't take a position through zero)"
+            )
         order = await _check_risk_and_submit(
             state,
             log,
             risk_result=risk_result,
             request_obj=risk_req,
             broker_fn=functools.partial(state.broker.submit_order, order_req),
-            error_msg="Order submission failed",
+            error_msg=error_msg,
             rejected_log_extras={"qty": str(eff_qty), "side": side},
         )
 
@@ -1002,9 +1075,9 @@ async def replace_order_impl(
     # in place of the spread's max loss.
     if original.order_class == OrderClass.MLEG.value:
         raise ToolError(
-            f"Order {order_id} is one leg of a spread order, which can't be replaced or "
-            "canceled: it works until it fills or expires at the close, reserving the max "
-            "loss of its unfilled part."
+            f"Order {order_id} is one leg of a spread order, which can't be re-priced: "
+            "cancel_order on it cancels the whole spread, then place the spread again at "
+            "the new price."
         )
     log = logger.bind(component=log_component, order_id=order_id, strategy=strategy)
 
@@ -1123,7 +1196,9 @@ async def replace_order_impl(
             log.warning("replace_failed", error=state.format_broker_error(e))
             raise ToolError(_order_call_error(state, e, "Order replacement failed")) from None
 
-        # OrderLog stores prices per-position-unit (premium notional for options).
+        # The row takes the broker's answer, not the request: the terms and fills
+        # it reports are the ones it works. OrderLog stores prices
+        # per-position-unit (premium notional for options).
         new_log_limit = position_unit_price(eff_symbol, new_order.limit_price)
         new_log_stop = position_unit_price(eff_symbol, new_order.stop_price)
         try:
@@ -1131,16 +1206,24 @@ async def replace_order_impl(
                 original,
                 new_order.id,
                 new_client_order_id,
-                qty=eff_qty,
+                qty=new_order.qty if new_order.qty is not None else eff_qty,
                 order_type=new_order.order_type.value,
                 limit_price=new_log_limit,
                 stop_price=new_log_stop,
-                trail_percent=eff_trail,
+                trail_percent=new_order.trail_percent,
                 time_in_force=new_order.time_in_force.value,
                 expires_at=new_order.expires_at,
                 extended_hours=new_order.extended_hours,
                 cycle_id=state.cycle_id,
                 risk_price=position_unit_price(eff_symbol, price),
+                filled_qty=new_order.filled_qty,
+                filled_avg_price=position_unit_price(eff_symbol, new_order.filled_avg_price),
+                total_fees=state.broker.estimate_fee(
+                    filled_qty=new_order.filled_qty,
+                    filled_avg_price=new_order.filled_avg_price,
+                    side=eff_side,
+                    market=state.market,
+                ),
             )
         except Exception as e:
             log.critical(

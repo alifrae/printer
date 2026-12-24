@@ -102,7 +102,8 @@ class RiskLimits(BaseModel):
     """Prediction only: when set, the only series it may trade."""
 
     max_position_value: Decimal | None = None
-    """Dollars in any one position. A spread counts at its max loss."""
+    """Dollars in any one position. Option legs on one underlying are one position, at their
+    max loss."""
     max_order_value: Decimal | None = None
     """Dollars in one order."""
     max_exposure: Decimal | None = None

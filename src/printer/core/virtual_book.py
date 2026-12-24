@@ -40,7 +40,6 @@ from printer.trading.models import (
     TERMINAL_ORDER_STATUSES,
     IncomeActivity,
     Order,
-    OrderClass,
     OrderSide,
     OrderStatus,
     OrderType,
@@ -498,6 +497,9 @@ class VirtualBook:
         invalidation: str | None = None,
         replaces_order_id: str | None = None,
         risk_price: Decimal | None = None,
+        filled_qty: Decimal = ZERO,
+        filled_avg_price: Decimal | None = None,
+        total_fees: Decimal = ZERO,
     ) -> None:
         """Record a newly submitted order in the session order map.
 
@@ -505,7 +507,10 @@ class VirtualBook:
         recorded context and must not fail an order. ``risk_price`` is the
         per-position-unit price a risk-checked order was valued at, which a buy
         reserves at while it works; on a spread's first buy leg, the spread's
-        max loss per contract of that leg.
+        max loss per contract of that leg. ``filled_qty``, ``filled_avg_price``
+        (per position unit) and ``total_fees`` are cumulative fill totals the
+        order opens at without booking them: a replacement's, carried over from
+        the order it replaced.
         """
         await self._store.record_session_order(
             order_id=order_id,
@@ -531,6 +536,9 @@ class VirtualBook:
             invalidation=truncate(invalidation, THESIS_MAX) if invalidation else None,
             replaces_order_id=replaces_order_id,
             risk_price=risk_price,
+            filled_qty=filled_qty,
+            filled_avg_price=filled_avg_price,
+            total_fees=total_fees,
         )
         self._log.info(
             "order_recorded",
@@ -861,13 +869,23 @@ class VirtualBook:
         extended_hours: bool | None,
         cycle_id: str | None,
         risk_price: Decimal | None,
+        filled_qty: Decimal,
+        filled_avg_price: Decimal | None,
+        total_fees: Decimal,
     ) -> None:
         """Record an order replacement: mark ``original`` 'replaced', insert the new order.
 
         A replacement is the same intent on new terms, so its session, symbol,
         side, order class, bracket parent, spread group, and thesis/invalidation
-        carry over from ``original``. An OCO's other leg names the replacement
-        as its parent instead.
+        carry over from ``original``, and every working order that named
+        ``original`` its parent (a bracket or OTO entry's exits, an OCO's other
+        leg) names the replacement instead, as the broker's group does.
+
+        ``filled_qty``, ``filled_avg_price`` (per position unit) and
+        ``total_fees`` are the fills the broker reports the new order with when
+        it accepts the replace: ``original``'s, carried over in its cumulative
+        totals. The new order opens at them without booking them, so its fills
+        book only past them; ``original``'s own row books its fills.
         """
         # Mark as replaced AND flag for fill verification in one update —
         # reconciliation will check if the broker partially filled this order
@@ -898,15 +916,18 @@ class VirtualBook:
             invalidation=original.invalidation,
             replaces_order_id=original.order_id,
             risk_price=risk_price,
+            filled_qty=filled_qty,
+            filled_avg_price=filled_avg_price,
+            total_fees=total_fees,
         )
-        if original.order_class == OrderClass.OCO.value:
-            await self._store.reparent_orders(original.order_id, new_order_id)
+        await self._store.reparent_orders(original.order_id, new_order_id)
         self._log.info(
             "order_replaced",
             old_order_id=original.order_id,
             new_order_id=new_order_id,
             session_id=original.session_id,
             symbol=original.symbol,
+            carried_filled_qty=str(filled_qty),
         )
 
     async def get_open_symbol_orders(self, session_id: str, symbol: str) -> list[OrderLog]:

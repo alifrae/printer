@@ -3,7 +3,6 @@ typed call, the real MCP server, a fake child harness, and the child's own tool 
 
 from datetime import UTC, datetime
 from decimal import Decimal
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -28,7 +27,7 @@ from printer.mcp.state import UnifiedResources
 from printer.scripted.base import Script, ScriptContext
 from printer.support.types import AgentHarnessType, AgentRole, MarketType
 from printer.tracking.store import TrackingStore
-from printer.trading.models import Order, OrderSide, OrderStatus, OrderType, TimeInForce
+from printer.trading.models import Order, OrderSide, OrderStatus, OrderType, Quote, TimeInForce
 from tests.agent_fakes import FakeOpenAIAuth
 from tests.helpers import (
     UNCONFINED,
@@ -106,7 +105,13 @@ async def test_a_scripted_cycle_gets_its_model_runs_answer(
         submitted_at=datetime.now(UTC),
     )
     market_data = AsyncMock()
-    market_data.get_latest_quote.return_value = SimpleNamespace(mid_price=Decimal("600"))
+    market_data.get_latest_quote.return_value = Quote(
+        symbol="SPY",
+        bid_price=Decimal("600"),
+        ask_price=Decimal("600"),
+        bid_size=Decimal("100"),
+        ask_size=Decimal("100"),
+    )
     sock, port = loopback_socket()
     url = f"http://127.0.0.1:{port}/mcp"
     settings = make_settings()

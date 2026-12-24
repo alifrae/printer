@@ -49,7 +49,7 @@ Each limit is opt-in: an unset one isn't checked. A limit set here replaces the 
 | `allowed_symbols` | list of string | `[]` | When set, the only symbols it may trade. |
 | `blocked_series` | list of string | `[]` | Prediction only: series tickers it may not trade. |
 | `allowed_series` | list of string | `[]` | Prediction only: when set, the only series it may trade. |
-| `max_position_value` | number | — | Dollars in any one position. A spread counts at its max loss. |
+| `max_position_value` | number | — | Dollars in any one position. Option legs on one underlying are one position, at their max loss. |
 | `max_order_value` | number | — | Dollars in one order. |
 | `max_exposure` | number | — | Dollars invested in all. Option legs on one underlying and expiry count together at their max loss, the figure their spread order reserves while it works. |
 | `max_positions` | integer | — | Positions open at once. Each option leg counts as one. |

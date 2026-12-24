@@ -365,6 +365,34 @@ class TestCodexHarness:
         assert not (tmp_path / "schema.json").exists()
         assert result.structured_output is None
 
+    @pytest.mark.parametrize("tool_access", [ToolAccess.UNRESTRICTED, ToolAccess.RESTRICTED])
+    async def test_only_a_deployment_running_scripts_shows_the_script_fields(
+        self, tmp_path: Path, tool_access: ToolAccess
+    ) -> None:
+        """The strict report schema codex fills carries the watcher's script fields
+        only where scripts run, and leaves them out of ``required`` elsewhere."""
+        with (
+            patch(_MOCK_TARGET, return_value=make_json_streaming_process([], returncode=0)),
+            _codex_run_dir(tmp_path),
+            patch("printer.harnesses.codex.shutil.rmtree"),
+        ):
+            await CodexHarness().run(
+                "test prompt",
+                SAMPLE_MCP,
+                SAMPLE_SESSION_ID,
+                output=AsyncMock(),
+                output_model=CycleReport,
+                spawn=UNCONFINED,
+                tool_access=tool_access,
+            )
+
+        expected = CycleReport.model_json_schema()
+        if tool_access is not ToolAccess.UNRESTRICTED:
+            for name in ("script", "script_seconds"):
+                expected["$defs"]["WatcherSpec"]["properties"].pop(name)
+        _openai_strict_required(expected)
+        assert json.loads((tmp_path / "schema.json").read_text()) == expected
+
     async def test_structured_output_parsed(self, tmp_path: Path) -> None:
         harness = CodexHarness()
         report_data = {

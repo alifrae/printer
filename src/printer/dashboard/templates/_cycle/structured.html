@@ -17,6 +17,9 @@
         <a href="/watchers/{{ watcher.id }}">details &rarr;</a>
     </div>
     <p style="margin:0.5rem 0;">{{ watcher.prompt }}</p>
+    {# The watchers row doesn't store the script; the report that set it does. #}
+    {% set w_spec = structured.get('watcher') or {} %}
+    {% if w_spec.get('script') %}<p class="dim" style="margin:0.5rem 0;">Script <code>{{ w_spec.script }}</code> every {{ w_spec.script_seconds | duration }}</p>{% endif %}
     <small class="dim">
         {{- watcher.symbols | join(', ') }}
         &bull; every {{ watcher.poll_seconds | duration }}

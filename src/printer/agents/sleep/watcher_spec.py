@@ -8,11 +8,22 @@ coordinator and everything it imports.
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 # Seconds between fast-path checks while markets trade. Agent-facing text quotes it.
 FAST_PATH_CHECK_SECONDS = 30
+
+# Tool calls a watch-script run may make. Agent-facing text quotes it.
+WATCH_SCRIPT_CALL_LIMIT = 20
+
+# WatcherSpec's fields that only a deployment running scripts shows its agents.
+WATCH_SCRIPT_FIELDS = ("script", "script_seconds")
+
+# Why a named watch script doesn't run: no code execution here, or a name that
+# leaves the workspace.
+type ScriptSkip = Literal["no_scripts", "outside_workspace"]
 
 
 # Nested in CycleReport, so its docstring and field descriptions ship in the
@@ -60,6 +71,14 @@ class WatcherSpec(BaseModel):
         "from this cycle's tool results, not from memory. The watcher treats "
         "anything not in the baseline as new, so a summarized baseline will "
         "re-trigger on facts you already know.",
+    )
+    script: str = Field(
+        default="",
+        description="Workspace Python file run every script_seconds while you sleep. A stdout "
+        "line starting `WAKE:` wakes you with that run's output.",
+    )
+    script_seconds: int = Field(
+        default=300, ge=30, le=21600, description="Seconds between script runs."
     )
 
 
@@ -130,6 +149,32 @@ class AdvisorConsult(BaseModel):
     at: datetime = Field(description="When the consult completed.")
 
 
+class WatchScriptSummary(BaseModel):
+    """The watch script's part of a no-fire summary.
+
+    Run counts and the last error are read from the stored runs, so they span
+    a restart; a run cut short (by the window's end or a restart) counts as
+    neither completed nor failed. The last output is held in memory, so after
+    a restart it waits for a resumed run to complete.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str = Field(description="The script as the watcher named it.")
+    skipped: ScriptSkip | None = Field(
+        default=None, description="Why the script never ran: the deployment, or its name."
+    )
+    completed: int = Field(default=0, description="Runs that exited 0.")
+    failed: int = Field(default=0, description="Runs that exited nonzero or timed out.")
+    last_error: str | None = Field(default=None, description="The latest failed run's error.")
+    last_output: str | None = Field(
+        default=None, description="The last completed run's stdout, its final lines."
+    )
+    last_output_at: datetime | None = Field(
+        default=None, description="When the run behind last_output ended."
+    )
+
+
 class WatcherSleepSummary(BaseModel):
     """Returned when a watcher window ended without a trigger.
 
@@ -180,6 +225,13 @@ class WatcherSleepSummary(BaseModel):
     consults: list[AdvisorConsult] = Field(
         default_factory=list,
         description="Advisor consults on completed checks that didn't fire (oldest first).",
+    )
+    prompt_watched: bool = Field(
+        default=True,
+        description="The prompt was watched; False when a script watched alone.",
+    )
+    script: WatchScriptSummary | None = Field(
+        default=None, description="The watch script's runs, when the watcher named one."
     )
 
     @property

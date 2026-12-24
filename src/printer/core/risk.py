@@ -59,22 +59,19 @@ def _unfilled_buys_note(amount: Decimal, orders: str = "buy orders") -> str:
 
 
 def _reserved_note(pending: _Reservations) -> str:
-    """Rejection-reason suffix naming what unfilled orders reserve and what frees
-    it: buys and short sales can be canceled, a spread only fills or expires
-    (day-only, and the agent can't cancel one)."""
+    """Rejection-reason suffix naming what unfilled orders reserve, spreads at their
+    max loss, so the agent knows cancelling stale orders frees the room."""
     buys, spreads = pending.total - pending.spreads, pending.spreads
     orders = "buy and short-sale orders" if pending.short_sales else "buy orders"
     if spreads <= ZERO:
         return _unfilled_buys_note(buys, orders)
-    spread_part = (
-        "for the max loss of your working spread orders until they fill or expire at the close"
+    spread_part = "for the max loss of your working spread orders"
+    reserved = (
+        f"${buys:.2f} reserved by your unfilled {orders} and ${spreads:.2f} {spread_part}"
+        if buys > ZERO
+        else f"${spreads:.2f} reserved {spread_part}"
     )
-    if buys <= ZERO:
-        return f" (includes ${spreads:.2f} reserved {spread_part})"
-    return (
-        f" (includes ${buys:.2f} reserved by your unfilled {orders} — cancel any you "
-        f"no longer want, to free room — and ${spreads:.2f} {spread_part})"
-    )
+    return f" (includes {reserved} — cancel any you no longer want, to free room)"
 
 
 def _new_symbols_note(pending: _Reservations) -> str:
@@ -170,6 +167,15 @@ class _Reservations:
     @property
     def new_symbols(self) -> int:
         return self.buy_symbols + self.spread_legs
+
+
+@dataclass(frozen=True, slots=True)
+class _OptionLegs:
+    """A session's option legs on one underlying, which count as one position."""
+
+    underlying: str
+    held: Decimal  # as position_values counts them
+    working: _Reservations  # what working orders on them reserve
 
 
 @dataclass(frozen=True)
@@ -322,14 +328,16 @@ class RiskManager:
         max_positions_check: RiskCheckResult,
         pending: _Reservations,
         pending_buy_value: Decimal = ZERO,
+        option_legs: _OptionLegs | None = None,
         limit_would_price: bool = True,
     ) -> list[RiskCheckResult]:
         """Shared position-aware checks used by single-leg, contract, and spread orders.
 
         Callers pre-build ``max_positions_check`` (single-symbol vs spread variant).
         ``new_pos_value`` is also pre-computed because the formula differs by asset class
-        (mark-to-market for equities, cumulative cost for contracts, max-loss for
-        spreads). ``risk_reducing`` orders are exempt from entry gates — callers
+        (mark-to-market for equities, cumulative cost for contracts; for an option
+        order, what ``option_legs`` holds plus the order). ``risk_reducing``
+        orders are exempt from entry gates — callers
         with allow_short pass the direction-adjusted flag, and ``qty`` is the
         entry portion only. ``limit_would_price``: whether a limit order would give
         an unpriced order a price.
@@ -340,7 +348,7 @@ class RiskManager:
                 [
                     self._check_max_order_value(qty, price, risk_reducing),
                     self._check_max_position_value(
-                        symbol, new_pos_value, risk_reducing, pending_buy_value
+                        symbol, new_pos_value, risk_reducing, pending_buy_value, option_legs
                     ),
                     self._check_max_exposure(qty, price, risk_reducing, positions, pending),
                 ]
@@ -398,8 +406,8 @@ class RiskManager:
         netting, so a protective buy-to-cover doesn't read as new committed
         capital. ``pending_spread_notional`` is the part of
         ``pending_buy_notional`` working spreads hold, listing every leg; a
-        spread's max loss is new risk, never a cover and no position value, so
-        it is netted against nothing and stays out of ``own``. What working
+        spread's max loss is new risk, never a cover, so it is netted against
+        nothing and stays out of ``own``. What working
         sells would sell past the held long, on a symbol the session may short,
         is a short on order: it reserves like a buy (pro rata across several
         sells), and buys on the symbol cover it as they would a held short. On
@@ -442,6 +450,27 @@ class RiskManager:
             bool(short_symbols),
         )
 
+    def _option_legs(
+        self,
+        underlying: str,
+        positions: list[Position],
+        pending_buy_notional: Mapping[str, Decimal] | None,
+        pending_spread_notional: Mapping[str, Decimal] | None,
+    ) -> _OptionLegs:
+        """The session's option legs on *underlying*, held and working."""
+
+        def on_underlying(symbol: str) -> bool:
+            return is_options_symbol(symbol) and underlying_symbol(symbol) == underlying
+
+        held = [p for p in positions if on_underlying(p.symbol)]
+        working = self._pending_reservations(
+            {s: n for s, n in (pending_buy_notional or {}).items() if on_underlying(s)},
+            {s: n for s, n in (pending_spread_notional or {}).items() if on_underlying(s)},
+            frozenset(),
+            held,
+        )
+        return _OptionLegs(underlying, sum(position_values(held), ZERO), working)
+
     def check_order(
         self,
         order: OrderRequest,
@@ -479,7 +508,8 @@ class RiskManager:
         Args:
             order: The order to validate.
             virtual_positions: Strategy's current virtual positions.
-            quote: The market's per-share quote, None when there is none.
+            quote: The per-share side of the market's quote the order crosses
+                (the ask for a buy, the bid for a sell), None when there is none.
                 The order is valued at ``check_price`` of it; an order that
                 needs a quote and has none fails the value-based checks closed.
             pending_sell_qty: Total unfilled sell qty already pending for this
@@ -490,13 +520,12 @@ class RiskManager:
                 can't all claim the same short as cover.
             pending_buy_notional: Session-scoped unfilled-buy dollars per
                 symbol. Reserved against max_exposure (all symbols),
-                max_position_value (this symbol), and max_positions (each
-                unheld symbol occupies a slot) — committed capital counts
-                before it fills.
+                max_position_value (this symbol; for an option, every contract
+                on its underlying), and max_positions (each unheld symbol
+                occupies a slot) — committed capital counts before it fills.
             pending_spread_notional: The part of ``pending_buy_notional``
                 the session's working spreads hold (their max loss), by leg,
-                listing every working leg: each also occupies a slot, and
-                none of it counts as position value.
+                listing every working leg: each also occupies a slot.
             pending_sell_notional: Session-scoped working sells by symbol,
                 leaving out exit legs and spread legs. Where the session may
                 short, what they would sell past the held long reserves like
@@ -624,13 +653,24 @@ class RiskManager:
             virtual_positions,
             pending_sell_notional,
         )
-        # new_pos_value: mark-to-market (equity/crypto/options)
+        pending_buy_value = pending.own
+        option_legs: _OptionLegs | None = None
+        # new_pos_value: mark-to-market (equity/crypto)
         if risk_reducing or price is None:
             new_pos_value = ZERO
         elif is_sell:
             # Short-opening sell: projected short magnitude, with pending
             # sells stacked in so concurrent sells can't each look small.
             new_pos_value = abs(held_qty - pending_sell_qty - order_qty) * price
+        elif is_options_symbol(order.symbol):
+            option_legs = self._option_legs(
+                underlying_symbol(order.symbol),
+                virtual_positions,
+                pending_buy_notional,
+                pending_spread_notional,
+            )
+            new_pos_value = option_legs.held + entry_qty * price
+            pending_buy_value = option_legs.working.total
         else:
             new_pos_value = abs(held_qty + order_qty) * price
 
@@ -646,7 +686,8 @@ class RiskManager:
                     order.symbol, risk_reducing, virtual_positions, pending
                 ),
                 pending=pending,
-                pending_buy_value=pending.own,
+                pending_buy_value=pending_buy_value,
+                option_legs=option_legs,
                 limit_would_price=not (shortable and is_sell),
             )
         )
@@ -678,7 +719,7 @@ class RiskManager:
         adds that max loss whole to what is held and reserved, without netting
         it against legs already held, so a fill can only lower the total.
         ``max_position_value`` reads it together with the option legs held on
-        its underlying and what working spreads on that underlying reserve.
+        its underlying and what working orders on them reserve.
         ``max_positions`` is checked against the OCC slots that would be NEW
         after fill (since vbook stores one position per leg).
 
@@ -708,9 +749,7 @@ class RiskManager:
         ]
 
         # Unfilled buys on the spread's own legs share their slots with the
-        # spread, so legs are "own" symbols. Their premium is not stacked into
-        # position value (the spread's value is max-loss, not premium — mixing
-        # the two would overstate); working spreads' max loss is.
+        # spread, so legs are "own" symbols.
         pending = self._pending_reservations(
             pending_buy_notional,
             pending_spread_notional,
@@ -718,15 +757,8 @@ class RiskManager:
             virtual_positions,
             pending_sell_notional,
         )
-        held_on_underlying = position_values(
-            p
-            for p in virtual_positions
-            if is_options_symbol(p.symbol) and underlying_symbol(p.symbol) == underlying
-        )
-        working_on_underlying = (
-            notional
-            for symbol, notional in (pending_spread_notional or {}).items()
-            if underlying_symbol(symbol) == underlying
+        option_legs = self._option_legs(
+            underlying, virtual_positions, pending_buy_notional, pending_spread_notional
         )
         checks.extend(
             self._run_position_checks(
@@ -734,12 +766,14 @@ class RiskManager:
                 qty=Decimal(1),
                 risk_reducing=False,
                 price=cost_basis,
-                new_pos_value=sum((*held_on_underlying, *working_on_underlying), cost_basis),
+                new_pos_value=option_legs.held + cost_basis,
                 positions=virtual_positions,
                 max_positions_check=self._check_max_positions_for_spread(
                     order.legs, virtual_positions, pending
                 ),
                 pending=pending,
+                pending_buy_value=option_legs.working.total,
+                option_legs=option_legs,
             )
         )
 
@@ -1337,13 +1371,16 @@ class RiskManager:
         new_position_value: Decimal,
         risk_reducing: bool,
         pending_buy_value: Decimal = ZERO,
+        option_legs: _OptionLegs | None = None,
     ) -> RiskCheckResult:
         """Resulting position value must not exceed max_position_value.
 
         Callers pre-compute *new_position_value* because the formula differs
         by asset class (mark-to-market for equities, cumulative cost for contracts).
         ``pending_buy_value`` adds the symbol's unfilled buys — committed capital
-        that becomes position value on fill.
+        that becomes position value on fill. For an option order, the position is
+        ``option_legs``: *new_position_value* is what they hold plus the order, and
+        ``pending_buy_value`` what their working orders reserve.
         """
         if self.limits.max_position_value is None:
             return RiskCheckResult(passed=True, reason="No max_position_value limit")
@@ -1352,12 +1389,19 @@ class RiskManager:
 
         projected = new_position_value + pending_buy_value
         if projected > self.limits.max_position_value:
+            position, note = symbol, _unfilled_buys_note(pending_buy_value)
+            if option_legs is not None:
+                order_value = new_position_value - option_legs.held
+                position = (
+                    f"{option_legs.underlying} options, ${option_legs.held:.2f} held and "
+                    f"${order_value:.2f} for this order,"
+                )
+                note = _reserved_note(option_legs.working)
             return RiskCheckResult(
                 passed=False,
                 reason=(
-                    f"Position value ${projected:.2f} for {symbol} would exceed "
-                    f"max_position_value ${self.limits.max_position_value:.2f}"
-                    f"{_unfilled_buys_note(pending_buy_value)}"
+                    f"Position value ${projected:.2f} for {position} would exceed "
+                    f"max_position_value ${self.limits.max_position_value:.2f}{note}"
                 ),
                 rejection_kind=RejectionKind.MAX_POSITION_VALUE,
             )

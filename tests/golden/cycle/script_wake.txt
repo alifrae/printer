@@ -1,0 +1,46 @@
+## Session Context
+Cycle started: Tuesday, 2026-09-22 15:30 UTC | Cycle: 61 | Session duration: 2w 2d
+
+## Early Wake — Watcher Alert
+You were woken early. A watcher reported a potential condition match — verify with your own tools before acting.
+
+**Watcher reported**: `watch.py` printed: WAKE: SPY 15:25 bar closed 601.20, above 600
+**Watcher snapshot**: SPY 5m closes: 15:15 599.10, 15:20 599.80, 15:25 601.20
+WAKE: SPY 15:25 bar closed 601.20, above 600
+Reported at: 2026-09-22 15:29:00 UTC (60s ago)
+
+Set a new watcher if you want to continue monitoring conditions.
+
+## Previous Cycle Output (25m ago)
+Summary: Flat; waiting for SPY to close a 5-minute bar above 600.
+Plan you set last cycle (a starting point): Buy the breakout if the close holds.
+
+## Market Clock
+Now: Tuesday, 2026-09-22 15:30 UTC | Regular session: OPEN | Closes: 20:00 UTC
+
+## Account
+Equity: $10,000.00 | Buying Power: $10,000.00 | Invested (cost basis): $0.00 | P&L: $+0.00 (realized $+0.00) | Capital Allocation: $10,000.00
+
+## Portfolio State (snapshot — use tools for live data)
+**Positions:**
+No open positions.
+**Open Orders:**
+No open orders.
+
+## Session Order Journal
+No orders this session.
+
+## Your Notes
+_(2 notes · 134 of 40,000 chars.)_
+
+### thesis (2d 0h ago)
+<note>
+Core AI book: NVDA, MSFT, AVGO. Add on pullbacks to the 20-day.
+</note>
+
+---
+
+### plan (20h 0m ago)
+<note>
+Build to 70% invested over four weekly tranches; next tranche Thursday.
+</note>

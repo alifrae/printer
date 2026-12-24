@@ -17,6 +17,7 @@ from printer.agents.sleep.watcher_spec import (
     WatcherSleepSummary,
     WatcherSpec,
     WatcherTriggerContext,
+    WatchScriptSummary,
 )
 from printer.config import RiskLimits
 from printer.harnesses.models import CycleReport
@@ -911,6 +912,90 @@ def _resumed_quiet() -> CycleFixture:
     )
 
 
+def _script_watch_report() -> CycleReport:
+    return CycleReport(
+        summary="Flat; waiting for SPY to close a 5-minute bar above 600.",
+        next_cycle_plan="Buy the breakout if the close holds.",
+        wait_seconds=10800,
+        watcher=WatcherSpec(
+            prompt="", symbols=[], baseline="", script="watch.py", script_seconds=60
+        ),
+    )
+
+
+def _script_wake() -> CycleFixture:
+    live = LiveCycleState(
+        account=_account([]),
+        market_clock=_clock(),
+        positions=[],
+        open_orders=[],
+        notes=_notes(),
+        previous_report_at=NOW - timedelta(minutes=25),
+        session_orders=[],
+    )
+    return CycleFixture(
+        name="script_wake",
+        live=live,
+        kwargs={
+            "arrival": CycleArrival(
+                previous_report=_script_watch_report(),
+                cycle_number=61,
+                session_started_at=NOW - timedelta(days=16),
+                trigger_context=WatcherTriggerContext(
+                    watcher_label="watch.py",
+                    trigger_reason="`watch.py` printed: WAKE: SPY 15:25 bar closed 601.20,"
+                    " above 600",
+                    market_summary="SPY 5m closes: 15:15 599.10, 15:20 599.80, 15:25 601.20\n"
+                    "WAKE: SPY 15:25 bar closed 601.20, above 600",
+                    triggered_at=NOW - timedelta(minutes=1),
+                ),
+            ),
+            "risk": _NO_LIMITS,
+            "memory": _MEMORY,
+        },
+    )
+
+
+def _script_quiet() -> CycleFixture:
+    live = LiveCycleState(
+        account=_account([]),
+        market_clock=_clock(),
+        positions=[],
+        open_orders=[],
+        notes=_notes(),
+        previous_report_at=NOW - timedelta(hours=3),
+        session_orders=[],
+    )
+    return CycleFixture(
+        name="script_quiet",
+        live=live,
+        kwargs={
+            "arrival": CycleArrival(
+                previous_report=_script_watch_report(),
+                cycle_number=62,
+                session_started_at=NOW - timedelta(days=16),
+                watcher_summary=WatcherSleepSummary(
+                    check_count=0,
+                    duration_seconds=10800,
+                    symbols=[],
+                    prompt_watched=False,
+                    script=WatchScriptSummary(
+                        name="watch.py",
+                        completed=145,
+                        failed=2,
+                        last_error="exited 1\nKeyError: 'bars'",
+                        last_output="SPY 5m closes: 15:15 598.40, 15:20 598.90, 15:25 599.10\n"
+                        "no close above 600",
+                        last_output_at=NOW - timedelta(minutes=1),
+                    ),
+                ),
+            ),
+            "risk": _NO_LIMITS,
+            "memory": _MEMORY,
+        },
+    )
+
+
 def _held_restricted() -> CycleFixture:
     positions = [
         _position("ACME", "6", "231.00", "224.80"),
@@ -980,6 +1065,8 @@ CYCLE_FIXTURES: tuple[Callable[[], CycleFixture], ...] = (
     _late_start,
     _watcher_wake,
     _resumed_quiet,
+    _script_wake,
+    _script_quiet,
     _held_restricted,
     _multi_market,
 )

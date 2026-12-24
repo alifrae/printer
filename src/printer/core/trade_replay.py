@@ -241,11 +241,12 @@ def replay_trades(journal: TradeJournal) -> TradeReplay:
     for order in journal.orders:
         if not is_equity_symbol(order.symbol):
             continue
-        filled = order.filled_qty
+        # Its own fills: a replacement's filled_qty counts those it carried over.
+        closed, opened = closed_qty[order.order_id], opened_qty[order.order_id]
         if order.side == OrderSide.BUY:
-            actions[order.order_id] = "cover" if closed_qty[order.order_id] * 2 > filled else "buy"
+            actions[order.order_id] = "cover" if closed > opened else "buy"
         else:
-            actions[order.order_id] = "short" if opened_qty[order.order_id] * 2 > filled else "sell"
+            actions[order.order_id] = "short" if opened > closed else "sell"
     return TradeReplay(_merge_spread_round_trips(trips, journal.orders), actions)
 
 

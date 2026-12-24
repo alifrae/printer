@@ -24,9 +24,10 @@ from pydantic_core import to_json
 from printer.brokers import BrokerName
 from printer.brokers.alpaca.broker import AlpacaBroker
 from printer.brokers.alpaca.client import AlpacaAPIError, parse_order
+from printer.brokers.alpaca.fees import estimate_usd_fee
 from printer.brokers.alpaca.reconcile import reconcile_alpaca
 from printer.config import PortfolioRiskLimits, RiskLimits
-from printer.core.ledger_check import verify_session_ledger
+from printer.core.ledger_check import load_session_journals, replay_session, verify_session_ledger
 from printer.dashboard.routes._formatting import format_fill_rows, format_order_rows
 from printer.mcp.responses import PAGE_BUDGET_CHARS
 from printer.mcp.state import StockServerState, get_state
@@ -173,7 +174,7 @@ async def _make_stock_state(
     broker.estimate_fee_in_base = lambda **_kw: Decimal("0")
     broker.classify_market = AlpacaBroker.classify_market
     # Default quote so market-order price estimation sees a real Quote (the
-    # empty-book guard compares mid_price); tests override per scenario.
+    # empty-book guard compares a side of it); tests override per scenario.
     broker.get_calendar.return_value = _weekday_calendar()
     market_data = AsyncMock()
     market_data.get_latest_quote.return_value = _sample_quote()
@@ -235,13 +236,16 @@ def _simulate_broker_cancels(
     *,
     before: Mapping[str, Order] | None = None,
     after: Mapping[str, Order] | None = None,
+    spreads: Mapping[str, Iterable[str]] | None = None,
 ) -> None:
     """Broker orders read back as ``before`` until canceled, then as ``after`` —
-    NEW and CANCELED for an order missing from either."""
+    NEW and CANCELED for an order missing from either. A cancel of a spread's id
+    (a key of ``spreads``) cancels its legs."""
     canceled: set[str] = set()
 
     async def cancel(order_id: str, *, symbol: str) -> None:
         canceled.add(order_id)
+        canceled.update((spreads or {}).get(order_id, ()))
 
     def get_order(order_id: str) -> Order:
         if order_id in canceled:
@@ -252,6 +256,31 @@ def _simulate_broker_cancels(
 
     state.broker.cancel_order.side_effect = cancel
     state.broker.get_order.side_effect = get_order
+
+
+_SPREAD_LEG_IDS = ("leg-a", "leg-b")
+
+
+async def _record_working_spread(state: StockServerState) -> None:
+    """A working call spread ``sp-1``: its buy leg reserves the spread's max loss."""
+    legs = [
+        ("leg-a", "SPY260320C00600000", OrderSide.BUY, Decimal("150")),
+        ("leg-b", "SPY260320C00605000", OrderSide.SELL, None),
+    ]
+    for leg_id, symbol, side, risk_price in legs:
+        await state.virtual_book.record_order(
+            leg_id,
+            f"c-{leg_id}",
+            state.session_id,
+            "test-strategy",
+            symbol,
+            side,
+            Decimal("1"),
+            order_class="mleg",
+            status="new",
+            spread_group_id="sp-1",
+            risk_price=risk_price,
+        )
 
 
 async def _seed_filled_xyz_bracket(store: TrackingStore) -> None:
@@ -602,15 +631,15 @@ class TestPlaceOrder:
         )
         _accept_unfilled(state)
         ctx = make_ctx(state)
-        mid = _sample_quote().mid_price
+        ask = _sample_quote().ask_price
 
         first = await place_stock_order(symbol="AAPL", qty=10.0, side="buy", ctx=ctx)
-        assert await _risk_price(tracking_store, first.id) == mid
+        assert await _risk_price(tracking_store, first.id) == ask
         assert await tracking_store.get_pending_buy_notional_by_symbol("test-session") == {
-            "AAPL": 10 * mid
+            "AAPL": 10 * ask
         }
-        # $1,500 reserved + $1,500 > $2,000.
-        with pytest.raises(ToolError, match=r"includes \$1500\.00 reserved by your unfilled buy"):
+        # $1,505 reserved + $1,505 > $2,000.
+        with pytest.raises(ToolError, match=r"includes \$1505\.00 reserved by your unfilled buy"):
             await place_stock_order(symbol="MSFT", qty=10.0, side="buy", ctx=ctx)
         assert state.broker.submit_order.call_count == 1
 
@@ -650,7 +679,7 @@ class TestPlaceOrder:
 
         await place_stock_order(symbol="AAPL", qty=10.0, side="buy", ctx=ctx)
         with pytest.raises(
-            ToolError, match=r"Position value \$3000\.00 for AAPL would exceed max_position_value"
+            ToolError, match=r"Position value \$3010\.00 for AAPL would exceed max_position_value"
         ):
             await place_stock_order(symbol="AAPL", qty=10.0, side="buy", ctx=ctx)
 
@@ -690,16 +719,101 @@ class TestPlaceOrder:
         with pytest.raises(ToolError, match="would exceed max_exposure"):
             await place_stock_order(symbol="MSFT", notional=600.0, side="buy", ctx=ctx)
 
-    async def test_short_sale_records_its_check_price(self, tracking_store: TrackingStore) -> None:
+    @pytest.mark.parametrize("held", [None, "10"], ids=["short", "exit"])
+    async def test_market_sell_is_checked_at_the_bid(
+        self, tracking_store: TrackingStore, held: str | None
+    ) -> None:
         state = await _make_stock_state(
             tracking_store,
             risk_limits=RiskLimits(max_exposure=Decimal("100000"), allow_short=True),
         )
+        if held is not None:
+            await seed_position(tracking_store, "test-session", "AAPL", held, "100", "0")
         _accept_unfilled(state)
 
         sell = await place_stock_order(symbol="AAPL", qty=5.0, side="sell", ctx=make_ctx(state))
-        assert await _risk_price(tracking_store, sell.id) == _sample_quote().mid_price
+        assert await _risk_price(tracking_store, sell.id) == _sample_quote().bid_price
         assert await tracking_store.get_pending_buy_notional_by_symbol("test-session") == {}
+
+    @pytest.mark.parametrize("held", ["5", None], ids=["through-zero", "from-flat"])
+    async def test_refused_flip_says_to_close_first(
+        self, tracking_store: TrackingStore, held: str | None
+    ) -> None:
+        """The broker refuses an order that takes the position through zero, in words
+        that don't say so: only that refusal carries the two-order remedy."""
+        state = await _make_stock_state(tracking_store, risk_limits=RiskLimits(allow_short=True))
+        if held is not None:
+            await seed_position(tracking_store, "test-session", "XYZ", held, "100", "0")
+        state.market_data.get_latest_quote.return_value = _quote_at("XYZ", "100")
+        refusal = "insufficient qty available for order (requested: 8, available: 5)"
+        state.broker.submit_order.side_effect = AlpacaAPIError(403, refusal)
+
+        with pytest.raises(ToolError) as exc:
+            await place_stock_order(symbol="XYZ", qty=8.0, side="sell", ctx=make_ctx(state))
+        remedy = (
+            " (close the position first, then open the other side with a second order: "
+            "one order can't take a position through zero)"
+        )
+        assert str(exc.value) == (
+            f"Order submission failed{remedy if held else ''}: Alpaca API error 403: {refusal}"
+        )
+
+    @pytest.mark.parametrize(
+        ("cap", "accepted"), [("1504", False), ("1505", True)], ids=["over", "under"]
+    )
+    async def test_market_buy_is_checked_at_the_ask(
+        self, tracking_store: TrackingStore, cap: str, accepted: bool
+    ) -> None:
+        """10 at a 149.50 / 150.50 quote is valued at $1,505, not the $1,500 mid."""
+        state = await _make_stock_state(
+            tracking_store, risk_limits=RiskLimits(max_order_value=Decimal(cap))
+        )
+        _accept_unfilled(state)
+        ctx = make_ctx(state)
+
+        if not accepted:
+            with pytest.raises(
+                ToolError, match=r"Order value \$1505\.00 exceeds max_order_value \$1504\.00"
+            ):
+                await place_stock_order(symbol="AAPL", qty=10.0, side="buy", ctx=ctx)
+            state.broker.submit_order.assert_not_called()
+            return
+        order = await place_stock_order(symbol="AAPL", qty=10.0, side="buy", ctx=ctx)
+        assert await _risk_price(tracking_store, order.id) == Decimal("150.50")
+
+    @pytest.mark.parametrize(
+        ("side", "bid", "ask", "checked"),
+        [
+            ("buy", "149.50", "0", "149.50"),
+            ("sell", "0", "150.50", "150.50"),
+            ("buy", "0", "0", None),
+        ],
+        ids=["buy-no-ask", "sell-no-bid", "empty"],
+    )
+    async def test_one_sided_quote_prices_at_the_side_quoted(
+        self, tracking_store: TrackingStore, side: str, bid: str, ask: str, checked: str | None
+    ) -> None:
+        state = await _make_stock_state(
+            tracking_store,
+            risk_limits=RiskLimits(allow_short=True, max_order_value=Decimal("100000")),
+        )
+        state.market_data.get_latest_quote.return_value = Quote(
+            symbol="AAPL",
+            bid_price=Decimal(bid),
+            ask_price=Decimal(ask),
+            bid_size=Decimal("100"),
+            ask_size=Decimal("100"),
+        )
+        _accept_unfilled(state)
+        ctx = make_ctx(state)
+
+        if checked is None:
+            with pytest.raises(ToolError, match="no price available"):
+                await place_stock_order(symbol="AAPL", qty=10.0, side=side, ctx=ctx)
+            state.broker.submit_order.assert_not_called()
+            return
+        order = await place_stock_order(symbol="AAPL", qty=10.0, side=side, ctx=ctx)
+        assert await _risk_price(tracking_store, order.id) == Decimal(checked)
 
     @pytest.mark.parametrize("stop", ["200", "100"], ids=["above-quote", "below-quote"])
     async def test_buy_stop_checks_and_reserves_at_one_price(
@@ -861,7 +975,7 @@ class TestPlaceOrder:
     async def test_short_bracket_cover_legs_still_reserve(
         self, tracking_store: TrackingStore
     ) -> None:
-        """A short bracket's entry records its check price (the quote, above its
+        """A short bracket's entry records its check price (the bid, above its
         limit), and the bracket reserves through its buy-to-cover legs, counted once
         at the larger (the stop)."""
         state = await _make_stock_state(
@@ -881,7 +995,7 @@ class TestPlaceOrder:
             stop_loss_stop_price=110.0,
             ctx=make_ctx(state),
         )
-        assert await _risk_price(tracking_store, entry.id) == _sample_quote().mid_price
+        assert await _risk_price(tracking_store, entry.id) == _sample_quote().bid_price
         assert await tracking_store.get_pending_buy_notional_by_symbol("test-session") == {
             "AAPL": Decimal("1100")
         }
@@ -894,7 +1008,7 @@ class TestPlaceOrder:
         )
         _accept_unfilled(state)
         ctx = make_ctx(state)
-        mid = _sample_quote().mid_price
+        ask = _sample_quote().ask_price
         original = await place_stock_order(symbol="AAPL", qty=10.0, side="buy", ctx=ctx)
         state.broker.replace_order.return_value = Order(
             id="ord-new",
@@ -908,13 +1022,13 @@ class TestPlaceOrder:
             replaces=original.id,
         )
 
-        # 12 x $150 = $1,800 fits under $2,000 only with the original's own
-        # $1,500 left out.
+        # 12 x $150.50 = $1,806 fits under $2,000 only with the original's own
+        # $1,505 left out.
         await replace_stock_order(order_id=original.id, qty=12, ctx=ctx)
 
-        assert await _risk_price(tracking_store, "ord-new") == mid
+        assert await _risk_price(tracking_store, "ord-new") == ask
         assert await tracking_store.get_pending_buy_notional_by_symbol("test-session") == {
-            "AAPL": 12 * mid
+            "AAPL": 12 * ask
         }
 
     async def test_account_symbol_cap_counts_other_sessions_market_buys(
@@ -935,8 +1049,8 @@ class TestPlaceOrder:
         with pytest.raises(ToolError) as exc:
             await place_stock_order(symbol="AAPL", qty=10.0, side="buy", ctx=make_ctx(states[1]))
         assert (
-            "Account-wide safety limit: the account has $1500.00 of AAPL held or on order "
-            "across all strategies (limit $2000.00). This order adds $1500.00; $500.00 of room "
+            "Account-wide safety limit: the account has $1505.00 of AAPL held or on order "
+            "across all strategies (limit $2000.00). This order adds $1505.00; $495.00 of room "
             "is left under the limit. Closing positions is allowed."
         ) in str(exc.value)
 
@@ -1237,6 +1351,44 @@ class TestCancelOrder:
         with pytest.raises(ToolError, match=r"none of your orders has id .* use get_orders"):
             await cancel_order(order_id="5eed0003-0000-0000-0000-000000000000", ctx=ctx)
         state.broker.cancel_order.assert_not_called()
+
+    @pytest.mark.parametrize("asked", ["sp-1", "leg-b"], ids=["spread-id", "leg-id"])
+    async def test_spread_cancels_whole_through_its_parent(
+        self, tracking_store: TrackingStore, asked: str
+    ) -> None:
+        """The broker refuses a leg's id: the spread is canceled by its own id, every
+        leg's row follows the broker, and its reservation goes with it."""
+        state = await _make_stock_state(tracking_store)
+        await _record_working_spread(state)
+        _simulate_broker_cancels(state, spreads={"sp-1": _SPREAD_LEG_IDS})
+        assert await tracking_store.get_pending_buy_notional_by_symbol("test-session")
+
+        result = await cancel_order(order_id=asked, ctx=make_ctx(state))
+
+        state.broker.cancel_order.assert_called_once_with("sp-1", symbol="SPY260320C00600000")
+        assert (result.order_id, result.status) == (asked, "canceled")
+        assert [(o.order_id, o.status) for o in result.linked_orders] == [
+            ("leg-a", "canceled"),
+            ("leg-b", "canceled"),
+        ]
+        assert result.warning == (
+            "The cancel covers the whole spread sp-1, not one leg: linked_orders lists every leg."
+        )
+        assert await tracking_store.get_pending_session_orders("test-session") == []
+        assert await tracking_store.get_pending_buy_notional_by_symbol("test-session") == {}
+
+    async def test_refused_spread_cancel_leaves_it_working(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        state = await _make_stock_state(tracking_store)
+        await _record_working_spread(state)
+        _simulate_broker_cancels(state)
+        state.broker.cancel_order.side_effect = AlpacaAPIError(422, "order is not cancelable")
+
+        with pytest.raises(ToolError, match=r"^Cancel order sp-1 again: the broker refused"):
+            await cancel_order(order_id="sp-1", ctx=make_ctx(state))
+        pending = await tracking_store.get_pending_session_orders("test-session")
+        assert sorted(o.order_id for o in pending) == list(_SPREAD_LEG_IDS)
 
     async def test_reports_linked_legs_read_back_from_broker(
         self, tracking_store: TrackingStore
@@ -2328,32 +2480,23 @@ class TestCancelAllOrders:
         result = await cancel_all_orders(ctx=ctx)
         assert result.count == 0
 
-    async def test_mleg_legs_skipped_and_surfaced(self, tracking_store: TrackingStore) -> None:
-        """Spread legs can't be canceled individually — skipped, reported, and
-        the result is 'partial' so the agent doesn't read a false all-clear."""
+    async def test_working_spread_canceled_whole(self, tracking_store: TrackingStore) -> None:
+        """A spread is canceled once, by its own id, and its legs counted like orders."""
         state = await _make_stock_state(tracking_store)
-        ctx = make_ctx(state)
-
         await state.virtual_book.record_order(
             "o1", "c1", state.session_id, "test-strategy", "AAPL", OrderSide.BUY, Decimal("10")
         )
-        await state.virtual_book.record_order(
-            "leg1",
-            "c2",
-            state.session_id,
-            "test-strategy",
-            "SPY260320C00600000",
-            OrderSide.BUY,
-            Decimal("1"),
-            order_class="mleg",
-        )
+        await _record_working_spread(state)
+        _simulate_broker_cancels(state, spreads={"sp-1": _SPREAD_LEG_IDS})
 
-        _simulate_broker_cancels(state)
-        result = await cancel_all_orders(ctx=ctx)
-        assert result.status == "partial"
-        assert result.count == 1
-        assert result.skipped_spread_order_ids == ["leg1"]
-        assert state.broker.cancel_order.call_count == 1
+        result = await cancel_all_orders(ctx=make_ctx(state))
+
+        assert (result.status, result.count) == ("canceled", 3)
+        assert sorted(c.args[0] for c in state.broker.cancel_order.call_args_list) == [
+            "o1",
+            "sp-1",
+        ]
+        assert await tracking_store.get_pending_session_orders("test-session") == []
 
     async def test_broker_rejected_cancel_surfaced(self, tracking_store: TrackingStore) -> None:
         state = await _make_stock_state(tracking_store)
@@ -2383,12 +2526,17 @@ class TestCancelAllOrders:
     async def test_pending_and_filled_results_classified(
         self, tracking_store: TrackingStore
     ) -> None:
-        """Cancels stuck in pending_cancel or beaten by a fill must not be
-        counted as canceled."""
+        """Cancels stuck in pending_cancel, refused, or beaten by a fill must not
+        be counted as canceled."""
         state = await _make_stock_state(tracking_store)
         ctx = make_ctx(state)
 
-        for oid, coid, sym in [("o1", "c1", "AAPL"), ("o2", "c2", "MSFT"), ("o3", "c3", "XLF")]:
+        for oid, coid, sym in [
+            ("o1", "c1", "AAPL"),
+            ("o2", "c2", "MSFT"),
+            ("o3", "c3", "XLF"),
+            ("o4", "c4", "IWM"),
+        ]:
             await state.virtual_book.record_order(
                 oid, coid, state.session_id, "test-strategy", sym, OrderSide.BUY, Decimal("1")
             )
@@ -2406,8 +2554,16 @@ class TestCancelAllOrders:
                 filled_avg_price=Decimal("10"),
                 status=OrderStatus.FILLED,
             ),
+            "o4": _sample_order(
+                order_id="o4", symbol="IWM", qty=Decimal("1"), status=OrderStatus.PENDING_NEW
+            ),
         }
-        state.broker.cancel_order.return_value = None
+
+        async def cancel(order_id: str, *, symbol: str) -> None:
+            if order_id == "o4":
+                raise AlpacaAPIError(422, "order is not cancelable")
+
+        state.broker.cancel_order.side_effect = cancel
         state.broker.get_order.side_effect = lambda oid: orders[oid]
 
         result = await cancel_all_orders(ctx=ctx)
@@ -2415,7 +2571,7 @@ class TestCancelAllOrders:
         assert result.count == 1
         assert result.not_final_order_ids == ["o2"]
         assert result.filled_order_ids == ["o3"]
-        assert result.failed_order_ids == []
+        assert result.failed_order_ids == ["o4"]
 
 
 class TestCancelFilledOrder:
@@ -2510,6 +2666,44 @@ class TestCancelFilledOrder:
         # Non-terminal status keeps the order in reconciliation's pending set
         pending = await tracking_store.get_pending_session_orders("test-session")
         assert [o.order_id for o in pending] == ["ord-filled"]
+
+    @pytest.mark.parametrize(
+        ("read_back", "working"),
+        [
+            (OrderStatus.NEW, True),
+            (OrderStatus.PENDING_NEW, True),
+            (OrderStatus.PENDING_CANCEL, False),
+            (OrderStatus.CANCELED, False),
+        ],
+        ids=["still-working", "just-replaced", "already-canceling", "already-canceled"],
+    )
+    async def test_refused_cancel_is_told_by_the_read_back(
+        self, tracking_store: TrackingStore, read_back: OrderStatus, working: bool
+    ) -> None:
+        """The broker's 422 refuses a cancel it won't take now (a spread leg, an
+        order a moment after its replace), and one racing the order's end; only
+        the first leaves the order working."""
+        state = await _make_stock_state(tracking_store)
+        await self._setup_order(state)
+        state.broker.cancel_order.side_effect = AlpacaAPIError(422, "order is not cancelable")
+        state.broker.get_order.return_value = self._canceled_order().model_copy(
+            update={"status": read_back}
+        )
+
+        if working:
+            with pytest.raises(ToolError) as exc:
+                await cancel_order(order_id="ord-filled", ctx=make_ctx(state))
+            assert str(exc.value) == (
+                "Cancel order ord-filled again: the broker refused this cancel, and the "
+                f"order is still working ({read_back}). Its answer: Alpaca API error 422: "
+                "order is not cancelable"
+            )
+            return
+        result = await cancel_order(order_id="ord-filled", ctx=make_ctx(state))
+        assert result.status == read_back.value
+        if read_back is OrderStatus.PENDING_CANCEL:
+            assert result.warning is not None
+            assert result.warning.startswith("The broker accepted the cancel")
 
     async def test_cancel_and_record_returns_broker_status(
         self, tracking_store: TrackingStore
@@ -5460,6 +5654,48 @@ class TestReplaceStopOrder:
         assert original is not None
         assert original.stop_price == Decimal("140.00")
 
+    async def test_replacement_row_holds_the_terms_the_broker_works(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        """A trailing stop sell of 20 at 4%, replaced asking qty 19 and a 2% trail:
+        the broker's answer works 19 at 4%, and so does the row the agent reads."""
+        state = await _make_stock_state(tracking_store)
+        await seed_position(tracking_store, "test-session", "AAPL", "20", "150", "0")
+        await tracking_store.record_session_order(
+            order_id="trail-1",
+            client_order_id="ptr-test-trail1",
+            session_id="test-session",
+            strategy_name="test-strategy",
+            symbol="AAPL",
+            side="sell",
+            qty=Decimal("20"),
+            order_type="trailing_stop",
+            trail_percent=Decimal("4"),
+        )
+        state.broker.replace_order.return_value = Order(
+            id="trail-2",
+            symbol="AAPL",
+            qty=Decimal("19"),
+            filled_qty=ZERO,
+            side=OrderSide.SELL,
+            order_type=OrderType.TRAILING_STOP,
+            time_in_force=TimeInForce.DAY,
+            status=OrderStatus.NEW,
+            trail_percent=Decimal("4"),
+            stop_price=Decimal("144"),
+            replaces="trail-1",
+        )
+
+        await replace_stock_order(order_id="trail-1", qty=19, trail_percent=2, ctx=make_ctx(state))
+
+        assert state.broker.replace_order.call_args.kwargs["trail_percent"] == Decimal("2")
+        shown = await get_order(order_id="trail-2", ctx=make_ctx(state))
+        assert (shown.qty, shown.trail_percent, shown.stop_price) == (
+            Decimal("19"),
+            Decimal("4"),
+            Decimal("144"),
+        )
+
 
 class TestReplaceSellPendingSellQty:
     async def test_replace_sell_accounts_for_other_pending_sells(
@@ -5707,6 +5943,86 @@ class TestReplaceBracketLeg:
         limits = RiskLimits(allow_short=True, max_position_value=Decimal("1500.00"))
         assert (await self._amend_take_profit(tracking_store, limits)).id == "leg-tp-2"
 
+    @staticmethod
+    async def _reprice_entry(tracking_store: TrackingStore, state: StockServerState) -> None:
+        """Re-price the resting entry to $251: the broker's replacement ord-parent-2
+        works the same two exits."""
+        await TestReplaceBracketLeg._setup_bracket(tracking_store)
+        state.broker.replace_order.return_value = Order(
+            id="ord-parent-2",
+            symbol="IBM",
+            qty=Decimal("5"),
+            filled_qty=ZERO,
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            time_in_force=TimeInForce.DAY,
+            status=OrderStatus.NEW,
+            limit_price=Decimal("251"),
+            order_class=OrderClass.BRACKET,
+            replaces="ord-parent",
+        )
+        await replace_stock_order(order_id="ord-parent", limit_price=251.0, ctx=make_ctx(state))
+
+    async def test_exits_follow_a_repriced_entry_and_stay_amendable(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        state = await _make_stock_state(tracking_store)
+        await self._reprice_entry(tracking_store, state)
+
+        linked = await tracking_store.get_linked_orders("ord-parent-2")
+        assert sorted(o.order_id for o in linked) == ["leg-sl", "leg-tp"]
+        # The exits sell nothing until the entry fills; the entry reserves 5 x $251.
+        assert await tracking_store.get_pending_sell_qty("test-session", "IBM") == ZERO
+        assert await tracking_store.get_pending_buy_notional_by_symbol("test-session") == {
+            "IBM": Decimal("1255")
+        }
+        state.broker.replace_order.return_value = Order(
+            id="leg-tp-2",
+            symbol="IBM",
+            qty=Decimal("5"),
+            filled_qty=ZERO,
+            side=OrderSide.SELL,
+            order_type=OrderType.LIMIT,
+            time_in_force=TimeInForce.DAY,
+            status=OrderStatus.NEW,
+            limit_price=Decimal("263.50"),
+            replaces="leg-tp",
+        )
+        result = await replace_stock_order(
+            order_id="leg-tp", limit_price=263.50, ctx=make_ctx(state)
+        )
+        assert result.id == "leg-tp-2"
+
+    async def test_cancel_of_a_repriced_entry_reports_its_exits(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        state = await _make_stock_state(tracking_store)
+        await self._reprice_entry(tracking_store, state)
+        _simulate_broker_cancels(state)
+
+        result = await cancel_order(order_id="ord-parent-2", ctx=make_ctx(state))
+
+        assert {o.order_id for o in result.linked_orders} == {"leg-tp", "leg-sl"}
+
+    async def test_filled_repriced_entry_names_its_exits(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        state = await _make_stock_state(tracking_store)
+        await self._reprice_entry(tracking_store, state)
+        filled = _sample_order(
+            order_id="ord-parent-2",
+            symbol="IBM",
+            qty=Decimal("5"),
+            filled_qty=Decimal("5"),
+            filled_avg_price=Decimal("251"),
+            status=OrderStatus.FILLED,
+        )
+        _simulate_broker_cancels(state, before={"ord-parent-2": filled})
+
+        with pytest.raises(ToolError) as exc:
+            await cancel_order(order_id="ord-parent-2", ctx=make_ctx(state))
+        assert "leg-tp" in str(exc.value) and "leg-sl" in str(exc.value)
+
     async def test_replace_leg_beyond_parent_qty_rejected(
         self, tracking_store: TrackingStore
     ) -> None:
@@ -5817,6 +6133,100 @@ class TestReplaceBracketLeg:
         )
 
 
+class TestBracketExitsPendingSells:
+    """A bracket's exits sell only what its entry has bought: while the entry rests
+    they hold back none of the shares the session already holds, as at the broker."""
+
+    @staticmethod
+    async def _bracket(store: TrackingStore, entry_side: str, filled: str) -> None:
+        """A 10-share bracket entry on *entry_side* with *filled* of it filled, its
+        two exits held."""
+        exit_side = "sell" if entry_side == "buy" else "buy"
+        await store.record_session_order(
+            order_id="entry",
+            client_order_id="ptr-test-entry",
+            session_id="test-session",
+            strategy_name="test-strategy",
+            symbol="XYZ",
+            side=entry_side,
+            qty=Decimal("10"),
+            order_type="limit",
+            limit_price=Decimal("40"),
+            order_class="bracket",
+            status="accepted",
+        )
+        for leg, kind, price in (("tp", "limit", "44"), ("sl", "stop", "36")):
+            await store.record_session_order(
+                order_id=leg,
+                client_order_id=f"ptr-test-{leg}",
+                session_id="test-session",
+                strategy_name="test-strategy",
+                symbol="XYZ",
+                side=exit_side,
+                qty=Decimal("10"),
+                order_type=kind,
+                limit_price=Decimal(price) if kind == "limit" else None,
+                stop_price=Decimal(price) if kind == "stop" else None,
+                parent_order_id="entry",
+                status="held",
+            )
+        if filled != "0":
+            await store.virtual_book.record_fill("entry", Decimal(filled), Decimal("40"))
+            if filled == "10":
+                await store.update_session_order("entry", status="filled")
+
+    @pytest.mark.parametrize("filled", ["0", "4", "10"], ids=["resting", "part-filled", "filled"])
+    async def test_held_shares_stay_sellable(
+        self, tracking_store: TrackingStore, filled: str
+    ) -> None:
+        """Hold 10, then a bracket buy of 10: the exits hold back what the entry
+        filled, so the 10 held before it stay sellable."""
+        state = await _make_stock_state(tracking_store)
+        await seed_position(tracking_store, "test-session", "XYZ", "10", "40", "0")
+        await self._bracket(tracking_store, "buy", filled)
+        assert await tracking_store.get_pending_sell_qty("test-session", "XYZ") == Decimal(filled)
+        _accept_unfilled(state)
+
+        with pytest.raises(ToolError, match="only 10 available"):
+            await place_stock_order(
+                symbol="XYZ",
+                qty=11.0,
+                side="sell",
+                order_type="limit",
+                limit_price=45.0,
+                ctx=make_ctx(state),
+            )
+        await place_stock_order(
+            symbol="XYZ",
+            qty=10.0,
+            side="sell",
+            order_type="limit",
+            limit_price=45.0,
+            ctx=make_ctx(state),
+        )
+
+    async def test_a_short_brackets_exits_leave_the_short_coverable(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        """Short 10, then a short bracket of 10 resting: buying back the 10 held
+        short still covers, so a limit meant for new positions doesn't apply."""
+        limits = RiskLimits(allow_short=True, max_order_value=Decimal("100"))
+        state = await _make_stock_state(tracking_store, risk_limits=limits)
+        await seed_position(tracking_store, "test-session", "XYZ", "-10", "40", "0")
+        await self._bracket(tracking_store, "sell", "0")
+        assert await tracking_store.get_pending_buy_qty("test-session", "XYZ") == ZERO
+        _accept_unfilled(state)
+
+        await place_stock_order(
+            symbol="XYZ",
+            qty=10.0,
+            side="buy",
+            order_type="limit",
+            limit_price=40.0,
+            ctx=make_ctx(state),
+        )
+
+
 class TestReplaceOrderReadOnly:
     async def test_replace_blocked_in_read_only(self, tracking_store: TrackingStore) -> None:
         """Replace order should be blocked in read-only mode."""
@@ -5826,6 +6236,326 @@ class TestReplaceOrderReadOnly:
 
         with pytest.raises(ToolError, match="read-only"):
             await replace_stock_order(order_id="ord-123", limit_price=155.0, ctx=ctx)
+
+
+class TestReplacePartFilled:
+    """The broker's replacement of a part-filled order carries the original's fills
+    in its own cumulative totals: a buy of 20 with 7 filled, replaced to 25, starts
+    at 7 of 25. Each fill is booked once, on the order that took it."""
+
+    @staticmethod
+    def _order(
+        order_id: str,
+        *,
+        side: OrderSide = OrderSide.BUY,
+        qty: str = "20",
+        filled: str = "0",
+        avg: str | None = None,
+        status: OrderStatus = OrderStatus.NEW,
+        limit: str = "12.00",
+        replaces: str | None = None,
+    ) -> Order:
+        return Order(
+            id=order_id,
+            symbol="XYZ",
+            qty=Decimal(qty),
+            filled_qty=Decimal(filled),
+            filled_avg_price=opt_decimal(avg),
+            side=side,
+            order_type=OrderType.LIMIT,
+            time_in_force=TimeInForce.DAY,
+            status=status,
+            limit_price=Decimal(limit),
+            replaces=replaces,
+        )
+
+    @staticmethod
+    async def _state(tracking_store: TrackingStore) -> StockServerState:
+        state = await _make_stock_state(tracking_store)
+        state.broker.estimate_fee = lambda *, market, **kw: estimate_usd_fee(market, **kw) or ZERO
+        return state
+
+    @staticmethod
+    async def _place(state: StockServerState, answer: Order) -> None:
+        state.broker.submit_order.return_value = answer
+        assert answer.side is not None and answer.qty is not None
+        await place_stock_order(
+            symbol="XYZ",
+            qty=float(answer.qty),
+            side="buy" if answer.side == OrderSide.BUY else "sell",
+            order_type="limit",
+            limit_price=float(answer.limit_price or 0),
+            ctx=make_ctx(state),
+        )
+
+    @staticmethod
+    async def _replace(
+        state: StockServerState, order_id: str, answer: Order, **change: Any
+    ) -> Order:
+        state.broker.replace_order.return_value = answer
+        return await replace_stock_order(order_id=order_id, ctx=make_ctx(state), **change)
+
+    @staticmethod
+    async def _held(state: StockServerState) -> Decimal:
+        pos = await state.virtual_book.get_position("test-session", "XYZ")
+        return ZERO if pos is None else pos.qty
+
+    @staticmethod
+    async def _fills(store: TrackingStore, order_id: str) -> list[tuple[Decimal, Decimal]]:
+        events = await store.get_fill_events("test-session", order_id=order_id)
+        return [(f.fill_qty, f.fill_price) for f in events]
+
+    async def _replace_part_filled_buy(self, state: StockServerState) -> Order:
+        """Buy 20 @ $12, 7 fill @ $11.99, replaced to 25; one pass after it.
+        Returns the broker's answer to the replace."""
+        await self._place(state, self._order("a"))
+        part = self._order("a", filled="7", avg="11.99", status=OrderStatus.PARTIALLY_FILLED)
+        await _reconcile_test_session(state, [part])
+        answer = self._order(
+            "b",
+            qty="25",
+            filled="7",
+            avg="11.99",
+            status=OrderStatus.PARTIALLY_FILLED,
+            replaces="a",
+        )
+        assert await self._replace(state, "a", answer, qty=25) == answer
+        replaced = part.model_copy(update={"status": OrderStatus.REPLACED})
+        await _reconcile_test_session(state, [replaced, answer])
+        return answer
+
+    async def test_replace_of_a_part_filled_buy_books_its_fills_once(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        state = await self._state(tracking_store)
+        await self._replace_part_filled_buy(state)
+
+        assert await self._held(state) == Decimal("7")
+        assert await self._fills(tracking_store, "a") == [(Decimal("7"), Decimal("11.99"))]
+        assert await self._fills(tracking_store, "b") == []
+        # The agent reads the broker's count, and the rest works: 18 at $12.
+        shown = await get_order(order_id="b", ctx=make_ctx(state))
+        assert (shown.filled_qty, shown.qty, shown.filled_avg_price) == (
+            Decimal("7"),
+            Decimal("25"),
+            Decimal("11.99"),
+        )
+        reserved = await tracking_store.get_pending_buy_notional_by_symbol("test-session")
+        assert reserved == {"XYZ": Decimal("216")}
+        assert await verify_session_ledger(tracking_store, "test-session") == []
+
+    async def test_a_later_fill_on_the_replacement_books_only_its_new_shares(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        state = await self._state(tracking_store)
+        answer = await self._replace_part_filled_buy(state)
+
+        # 18 more at $12.00: the broker's average over all 25 is $11.9972.
+        filled = answer.model_copy(
+            update={
+                "filled_qty": Decimal("25"),
+                "filled_avg_price": Decimal("11.9972"),
+                "status": OrderStatus.FILLED,
+            }
+        )
+        replaced = self._order("a", filled="7", avg="11.99", status=OrderStatus.REPLACED)
+        await _reconcile_test_session(state, [replaced, filled])
+
+        assert await self._fills(tracking_store, "b") == [(Decimal("18"), Decimal("12.00"))]
+        pos = await state.virtual_book.get_position("test-session", "XYZ")
+        assert pos is not None
+        assert (pos.qty, pos.avg_entry_price) == (Decimal("25"), Decimal("11.9972"))
+        assert await verify_session_ledger(tracking_store, "test-session") == []
+
+    async def test_a_chain_of_replaces_books_the_fills_once(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        state = await self._state(tracking_store)
+        await self._place(state, self._order("a"))
+        part = self._order("a", filled="3", avg="12.00", status=OrderStatus.PARTIALLY_FILLED)
+        await _reconcile_test_session(state, [part])
+        b = self._order(
+            "b",
+            filled="3",
+            avg="12.00",
+            status=OrderStatus.PARTIALLY_FILLED,
+            limit="11.70",
+            replaces="a",
+        )
+        await self._replace(state, "a", b, limit_price=11.70)
+        a_done = part.model_copy(update={"status": OrderStatus.REPLACED})
+        await _reconcile_test_session(state, [a_done, b])
+        c = b.model_copy(update={"id": "c", "qty": Decimal("25"), "replaces": "b"})
+        await self._replace(state, "b", c, qty=25)
+        b_done = b.model_copy(update={"status": OrderStatus.REPLACED})
+        await _reconcile_test_session(state, [a_done, b_done, c])
+
+        assert await self._held(state) == Decimal("3")
+        assert await self._fills(tracking_store, "b") == []
+        assert await self._fills(tracking_store, "c") == []
+        # 22 left to fill, at the re-priced limit.
+        reserved = await tracking_store.get_pending_buy_notional_by_symbol("test-session")
+        assert reserved == {"XYZ": Decimal("22") * Decimal("11.70")}
+        assert await verify_session_ledger(tracking_store, "test-session") == []
+
+    async def test_fills_the_book_had_not_seen_at_the_replace_book_once(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        """The book has 3 of the original's fills when the broker's answer carries 7."""
+        state = await self._state(tracking_store)
+        await self._place(state, self._order("a"))
+        part = self._order("a", filled="3", avg="12.00", status=OrderStatus.PARTIALLY_FILLED)
+        await _reconcile_test_session(state, [part])
+        answer = self._order(
+            "b",
+            filled="7",
+            avg="11.99",
+            status=OrderStatus.PARTIALLY_FILLED,
+            limit="11.70",
+            replaces="a",
+        )
+        await self._replace(state, "a", answer, limit_price=11.70)
+        replaced = self._order("a", filled="7", avg="11.99", status=OrderStatus.REPLACED)
+        await _reconcile_test_session(state, [replaced, answer])
+
+        assert await self._held(state) == Decimal("7")
+        # The 4 it hadn't seen, at their own price: (7 x 11.99 - 3 x 12.00) / 4.
+        assert sorted(await self._fills(tracking_store, "a")) == [
+            (Decimal("3"), Decimal("12.00")),
+            (Decimal("4"), Decimal("11.9825")),
+        ]
+        assert await self._fills(tracking_store, "b") == []
+
+    async def test_replace_of_an_unfilled_order_books_the_replacement_fills(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        state = await self._state(tracking_store)
+        await self._place(state, self._order("a"))
+        await _reconcile_test_session(state, [self._order("a")])
+        answer = self._order("b", replaces="a", limit="11.95")
+        await self._replace(state, "a", answer, limit_price=11.95)
+        row = await tracking_store.get_session_order("b")
+        assert row is not None
+        assert (row.filled_qty, row.filled_avg_price, row.total_fees) == (ZERO, None, ZERO)
+
+        replaced = self._order("a", status=OrderStatus.REPLACED)
+        filled = answer.model_copy(
+            update={
+                "filled_qty": Decimal("20"),
+                "filled_avg_price": Decimal("11.95"),
+                "status": OrderStatus.FILLED,
+            }
+        )
+        await _reconcile_test_session(state, [replaced, filled])
+
+        assert await self._held(state) == Decimal("20")
+        assert await self._fills(tracking_store, "b") == [(Decimal("20"), Decimal("11.95"))]
+
+    async def _hold_and_part_sell(self, state: StockServerState) -> Order:
+        """Hold 1000 @ $40; sell 600 @ $41, 240 fill; re-priced to $40.50, one pass
+        after it. Returns the broker's answer to the replace."""
+        await self._place(
+            state,
+            self._order(
+                "buy",
+                qty="1000",
+                filled="1000",
+                avg="40.00",
+                status=OrderStatus.FILLED,
+                limit="40.00",
+            ),
+        )
+        sell = self._order("s", side=OrderSide.SELL, qty="600", limit="41.00")
+        await self._place(state, sell)
+        part = sell.model_copy(
+            update={
+                "filled_qty": Decimal("240"),
+                "filled_avg_price": Decimal("41.00"),
+                "status": OrderStatus.PARTIALLY_FILLED,
+            }
+        )
+        await _reconcile_test_session(state, [part])
+        answer = part.model_copy(
+            update={"id": "s2", "limit_price": Decimal("40.50"), "replaces": "s"}
+        )
+        await self._replace(state, "s", answer, limit_price=40.50)
+        replaced = part.model_copy(update={"status": OrderStatus.REPLACED})
+        await _reconcile_test_session(state, [replaced, answer])
+        return answer
+
+    async def test_a_part_filled_sell_replaced_leaves_the_rest_sellable(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        state = await self._state(tracking_store)
+        answer = await self._hold_and_part_sell(state)
+
+        assert await self._held(state) == Decimal("760")
+        assert await self._fills(tracking_store, "s2") == []
+        # The replacement holds back only its unfilled 360.
+        assert await tracking_store.get_pending_sell_qty("test-session", "XYZ") == Decimal("360")
+        repriced = answer.model_copy(
+            update={"id": "s3", "limit_price": Decimal("40.40"), "replaces": "s2"}
+        )
+        assert (await self._replace(state, "s2", repriced, limit_price=40.40)).id == "s3"
+        _accept_unfilled(state)
+        with pytest.raises(ToolError, match=r"only 400 available \(760 held, 360 pending sell\)"):
+            await place_stock_order(
+                symbol="XYZ",
+                qty=401.0,
+                side="sell",
+                order_type="limit",
+                limit_price=41.0,
+                ctx=make_ctx(state),
+            )
+        await place_stock_order(
+            symbol="XYZ",
+            qty=400.0,
+            side="sell",
+            order_type="limit",
+            limit_price=41.0,
+            ctx=make_ctx(state),
+        )
+
+    async def test_a_part_filled_sell_replaced_pays_its_fees_once(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        state = await self._state(tracking_store)
+        answer = await self._hold_and_part_sell(state)
+
+        # The other 360 at $40.50: the broker's average over all 600 is $40.70.
+        filled = answer.model_copy(
+            update={
+                "filled_qty": Decimal("600"),
+                "filled_avg_price": Decimal("40.70"),
+                "status": OrderStatus.FILLED,
+            }
+        )
+        replaced = self._order(
+            "s",
+            side=OrderSide.SELL,
+            qty="600",
+            filled="240",
+            avg="41.00",
+            status=OrderStatus.REPLACED,
+            limit="41.00",
+        )
+        await _reconcile_test_session(state, [replaced, filled])
+
+        # Regulatory fees on 240 @ $41 are $0.25, on all 600 @ $40.70 $0.62: the
+        # replacement pays the $0.37 past what it opened with.
+        events = await tracking_store.get_fill_events("test-session", symbols=["XYZ"])
+        fees = {(e.order_id, e.fill_qty, e.fill_price): e.fee for e in events if e.side == "sell"}
+        assert fees == {
+            ("s", Decimal("240"), Decimal("41.00")): Decimal("0.25"),
+            ("s2", Decimal("360"), Decimal("40.50")): Decimal("0.37"),
+        }
+        pos = await state.virtual_book.get_position("test-session", "XYZ")
+        assert pos is not None
+        # 240 x $1.00 + 360 x $0.50, less $0.62 of fees.
+        assert (pos.qty, pos.realized_pnl) == (Decimal("400"), Decimal("419.38"))
+        assert await verify_session_ledger(tracking_store, "test-session") == []
+        replayed = replay_session(await load_session_journals(tracking_store, "test-session"))
+        assert replayed["XYZ"].fully_journaled
 
 
 # ── close_stock_position bracket leg cleanup ────────────────────────────
@@ -6736,10 +7466,10 @@ class TestNotionalOrders:
         self, tracking_store: TrackingStore
     ) -> None:
         """The broker receives the exact dollar amount; risk and the vbook get
-        a synthetic qty derived from the live mid so caps still apply."""
+        a synthetic qty derived from the live ask so caps still apply."""
         state = await _make_stock_state(tracking_store)
         ctx = make_ctx(state)
-        state.market_data.get_latest_quote.return_value = _sample_quote("AAPL")  # mid 150
+        state.market_data.get_latest_quote.return_value = _quote_at("AAPL", "150")
         state.broker.submit_order.return_value = Order(
             id="ord-notional",
             symbol="AAPL",
@@ -6766,7 +7496,7 @@ class TestNotionalOrders:
 
         recorded = await tracking_store.get_session_order("ord-notional")
         assert recorded is not None
-        assert Decimal(recorded.qty) == Decimal("2")  # 300 / 150 mid
+        assert Decimal(recorded.qty) == Decimal("2")  # 300 / 150
 
     async def test_notional_fails_closed_without_price(self, tracking_store: TrackingStore) -> None:
         state = await _make_stock_state(tracking_store)

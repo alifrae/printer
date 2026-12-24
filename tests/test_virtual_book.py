@@ -1219,6 +1219,9 @@ async def _replace(
         extended_hours=None,
         cycle_id=None,
         risk_price=None,
+        filled_qty=Decimal("0"),
+        filled_avg_price=None,
+        total_fees=Decimal("0"),
     )
 
 
@@ -2563,15 +2566,19 @@ class TestRecordReplacement:
         new_leg = next(o for o in orders if o.order_id == "leg-2")
         assert new_leg.parent_order_id == "parent-1"
 
-    async def test_repriced_bracket_entry_leaves_its_legs(self, vbook: VirtualBook) -> None:
+    async def test_repriced_bracket_entry_takes_its_working_legs(self, vbook: VirtualBook) -> None:
+        """The broker's replacement entry works the same exits; a leg already
+        replaced keeps the entry it ended under."""
         await vbook.record_order(
             "entry-1", "ptr-sess1-entry", "sess-1", "strat1", "AAPL", OrderSide.BUY,
             Decimal("10"), order_type="limit", limit_price=Decimal("150"), order_class="bracket",
         )  # fmt: skip
-        await vbook.record_order(
-            "leg-tp", "ptr-sess1-tp", "sess-1", "strat1", "AAPL", OrderSide.SELL,
-            Decimal("10"), order_type="limit", parent_order_id="entry-1",
-        )  # fmt: skip
+        for leg in ("leg-tp", "leg-sl", "leg-old"):
+            await vbook.record_order(
+                leg, f"ptr-sess1-{leg}", "sess-1", "strat1", "AAPL", OrderSide.SELL,
+                Decimal("10"), order_type="limit", parent_order_id="entry-1", status="held",
+            )  # fmt: skip
+        await vbook.record_order_status("leg-old", "replaced")
 
         await _replace(
             vbook, "entry-1", "entry-2", "ptr-sess1-entry2", qty=Decimal("10"),
@@ -2579,7 +2586,8 @@ class TestRecordReplacement:
         )  # fmt: skip
 
         orders = await vbook.get_session_orders("sess-1", open_only=False)
-        assert next(o for o in orders if o.order_id == "leg-tp").parent_order_id == "entry-1"
+        parents = {o.order_id: o.parent_order_id for o in orders if o.order_id.startswith("leg")}
+        assert parents == {"leg-tp": "entry-2", "leg-sl": "entry-2", "leg-old": "entry-1"}
 
 
 # ── Oversell records signed (short) positions ───────────────────────────────

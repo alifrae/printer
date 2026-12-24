@@ -68,7 +68,7 @@ async def test_first_cycle_buys_and_records_the_buy() -> None:
     bought = datetime.fromisoformat(json.loads(mcp.calls[2][1]["content"]))
     assert datetime.now(UTC) - bought < timedelta(minutes=1)
     assert datetime.fromisoformat(report.wake_at) == bought + timedelta(days=1)
-    assert "ord-1" in report.summary
+    assert report.summary == "Placed a $100 SPY buy: order ord-1."
 
 
 async def test_waits_out_the_interval_without_trading() -> None:

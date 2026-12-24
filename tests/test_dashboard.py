@@ -2302,6 +2302,23 @@ class TestSessionDetailPage:
                 assert "10800s" not in html, url
                 assert "3h 0m" in html, url
 
+    async def test_watcher_card_shows_the_watch_script_from_the_report(
+        self, tracking_store: TrackingStore, make_app: Callable[..., FastAPI]
+    ):
+        """The watchers row doesn't store the script; both cards read it from the
+        report that set the watcher."""
+        sid = await seed_session(tracking_store)
+        spec = {"prompt": "", "symbols": [], "baseline": "", "script": "watch.py"}
+        cid = await seed_report_cycle(tracking_store, sid, watcher={**spec, "script_seconds": 90})
+        await tracking_store.create_watcher(
+            sid, cid, _FakeWatcher(prompt="", symbols=[]), triggers_json=EMPTY_TRIGGERS_JSON
+        )
+        app = make_app()
+        async with _client(app) as client:
+            for url in (f"/partials/sessions/{sid}/output", f"/cycles/{cid}"):
+                html = (await client.get(url)).text
+                assert "Script <code>watch.py</code> every 90s" in html, url
+
     async def test_restart_gap_is_not_shown_as_an_operator_pause(
         self, tracking_store: TrackingStore, make_app: Callable[..., FastAPI]
     ):

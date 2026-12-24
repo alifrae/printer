@@ -7,6 +7,7 @@ from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from printer.agents.sleep.watcher_spec import WATCH_SCRIPT_CALL_LIMIT
 from printer.config import RiskLimits
 from printer.prompts.template import render
 from printer.support.sandbox import TMP_GUIDANCE
@@ -81,8 +82,9 @@ def _format_risk_limits(
         lines.append(f"- Option DTE: at least {pluralize(min_dte, 'day')}")
     if risk.allow_short:
         lines.append(
-            "- Short selling enabled (stocks): selling beyond your held qty opens a short "
-            "(whole shares only)"
+            "- Short selling enabled (stocks): a sell with no shares held opens a short "
+            "(whole shares only). To flip long to short or short to long, close first, then "
+            "open the other side in a second order"
         )
     elif stocks_market:
         lines.append(
@@ -266,6 +268,7 @@ def build_system_rules(params: SystemRulesParams) -> str:
         notes_budget=params.notes_budget,
         running_memory=params.running_memory,
         hook_output_chars=HOOK_OUTPUT_MAX_CHARS,
+        watch_script_calls=WATCH_SCRIPT_CALL_LIMIT,
         web_search=params.web_search,
         save_notes=params.save_notes,
     )

@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import structlog
+import structlog.testing
+from structlog.contextvars import merge_contextvars
 
 from printer.agents.sleep.dreamer import _MIN_SLEEP_SECONDS, DreamReport, DreamScreen, maybe_dream
 from printer.agents.sleep.watcher_spec import WatcherSpec, WatcherTriggerContext
@@ -2966,6 +2968,26 @@ class TestProviderOutage:
         assert session.failing_since is None
 
 
+async def test_a_cycles_first_lines_carry_its_own_number(tracking_store: TrackingStore) -> None:
+    """Lines before a cycle's row exists carry its number and no cycle id, not the
+    last cycle's."""
+    report = AgentResult(
+        output="ok",
+        exit_code=0,
+        structured_output=CycleReport(summary="ok", wait_seconds=0.01),
+    )
+    with structlog.testing.capture_logs(processors=[merge_contextvars]) as logs:
+        await _drive_loop(tracking_store, report, max_cycles=2)
+
+    first, second = [c.id for c in reversed(await tracking_store.list_cycles())]
+    starting = [
+        (e["cycle_number"], e.get("cycle_id")) for e in logs if e["event"] == "cycle_starting"
+    ]
+    created = [(e["cycle_number"], e["cycle_id"]) for e in logs if e["event"] == "cycle_created"]
+    assert starting == [(1, None), (2, None)]
+    assert created == [(1, first), (2, second)]
+
+
 class TestSetupFailureHandling:
     async def test_setup_exception_becomes_failed_cycle_not_session_crash(
         self, tracking_store: TrackingStore
@@ -3473,6 +3495,13 @@ class TestComputeSleepFromWakeAt:
     def test_future_computes_delta(self) -> None:
         log = self._log()
         now = datetime(2026, 2, 23, 14, 0, 0, tzinfo=UTC)
+        wake = datetime(2026, 2, 23, 14, 30, 0, tzinfo=UTC)
+        assert compute_sleep_from_wake_at(wake, log, _now=now) == 1800
+        log.warning.assert_not_called()
+
+    def test_part_second_rounds_up(self) -> None:
+        log = self._log()
+        now = datetime(2026, 2, 23, 14, 0, 0, 650_000, tzinfo=UTC)
         wake = datetime(2026, 2, 23, 14, 30, 0, tzinfo=UTC)
         assert compute_sleep_from_wake_at(wake, log, _now=now) == 1800
         log.warning.assert_not_called()

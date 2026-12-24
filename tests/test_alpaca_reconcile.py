@@ -324,6 +324,7 @@ class TestReconcileSettlement:
             original, "o2", "ptr-abc12345-y", qty=Decimal("10"), order_type="limit",
             limit_price=Decimal("101"), stop_price=None, trail_percent=None, time_in_force="day",
             expires_at=None, extended_hours=False, cycle_id=None, risk_price=None,
+            filled_qty=Decimal("0"), filled_avg_price=None, total_fees=Decimal("0"),
         )  # fmt: skip
         unpriced = _order("o1", filled_qty="4", limit_price="100").model_copy(
             update={"status": OrderStatus.REPLACED}

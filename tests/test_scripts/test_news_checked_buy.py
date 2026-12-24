@@ -128,7 +128,7 @@ async def test_the_answer_decides_the_buy(answer: Any, buys: bool, says: str) ->
     assert _tools(mcp) == asked + (["place_stock_order"] if buys else [])
     if buys:
         assert mcp.calls[-1][1] == {"symbol": "MSFT", "notional": 100.0, "side": "buy"}
-        assert "ord-1" in report.summary
+        assert report.summary.startswith("Placed a $100 MSFT buy: order ord-1. ")
     checked = datetime.fromisoformat(json.loads(mcp.calls[4][1]["content"]))
     assert datetime.now(UTC) - checked < timedelta(minutes=1)
     assert datetime.fromisoformat(report.wake_at) == checked + timedelta(days=7)

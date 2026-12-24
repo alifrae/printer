@@ -37,6 +37,7 @@ from printer.tracking.models import (
     Cycle,
     FillEvent,
     LifecycleEvent,
+    OrderFee,
     OrderLog,
     PortfolioSnapshot,
     PositionRow,
@@ -287,14 +288,14 @@ def alpha_summary(snapshots: list[PortfolioSnapshot]) -> dict[str, Any] | None:
 
 def order_metrics(
     rts: list[RoundTrip],
-    orders: list[OrderLog],
+    order_fees: list[OrderFee],
     snapshots: list[PortfolioSnapshot],
 ) -> dict[str, str]:
     """Session-level trade-quality metrics for the summary bar."""
     wr = win_rate(rts)
     pf = profit_factor(rts)
     profile = win_loss_profile(rts)
-    fees = fee_summary(orders, rts)
+    fees = fee_summary(order_fees, rts)
     dd = max_drawdown(snapshots)
 
     avg_win_loss_fmt = "—"

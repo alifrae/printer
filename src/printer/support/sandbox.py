@@ -106,7 +106,7 @@ class _Row:
 def _row(role: AgentRole, session_id: str, run_workspace: Path | None) -> _Row:
     home = paths.AGENT_HOMES_DIR / session_id
     match role:
-        case AgentRole.AGENT | AgentRole.HOOK:
+        case AgentRole.AGENT | AgentRole.HOOK | AgentRole.WATCH_SCRIPT:
             return _Row(home, rw=(paths.ensure_session_workspace(session_id), home))
         case (
             AgentRole.WATCHER

@@ -78,7 +78,7 @@ async def _make_crypto_state(
     broker.estimate_fee = lambda **_kw: Decimal("0")
     broker.estimate_fee_in_base = lambda **_kw: Decimal("0")
     # Default quote so market-order price estimation sees a real Quote (the
-    # empty-book guard compares mid_price); tests override per scenario.
+    # empty-book guard compares a side of it); tests override per scenario.
     market_data = AsyncMock(spec=CryptoMarketDataClient)
     market_data.get_latest_quote.return_value = _sample_quote()
     return CryptoServerState(

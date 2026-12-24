@@ -1002,6 +1002,9 @@ class OrderFee(NamedTuple):
     fees: Decimal
     # When the order last filled; None for orders filled before the fill journal.
     filled_at: datetime | None
+    # Fees the order opened with: a replacement's for the fills it carried over,
+    # which the order it replaced booked.
+    opening_fees: Decimal = ZERO
 
 
 class FeeCorrection(BaseModel):

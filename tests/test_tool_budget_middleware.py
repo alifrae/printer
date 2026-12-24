@@ -14,12 +14,29 @@ import pytest
 from fastmcp.exceptions import ToolError
 
 from printer.config import Settings
+from printer.core.cycle import _build_run_context, cycle_budgets
 from printer.mcp.errors import RefusedToolError
 from printer.mcp.middleware.tool_budget import ToolBudgetMiddleware
-from printer.mcp.run_context import AgentRunContext, RunContextRegistry, ToolBudget, ToolMeta
+from printer.mcp.run_context import (
+    AgentRunContext,
+    OutputCapture,
+    RunContextRegistry,
+    ToolBudget,
+    ToolMeta,
+    build_hook_context,
+)
 from printer.mcp.tools.meta.structured_output import SUBMIT_FN_NAME
 from printer.support.types import AgentHarnessType, AgentRole
-from tests.helpers import RecordingCallNext, call_ctx, fake_request, make_run_context, tool_result
+from tests.helpers import (
+    RecordingCallNext,
+    call_ctx,
+    fake_request,
+    harness_mock,
+    make_run_context,
+    make_settings,
+    make_strategy,
+    tool_result,
+)
 
 _CATALOG = {
     "fetch_webpage": ToolMeta(tags=frozenset({"readonly"}), read_only_hint=True),
@@ -56,19 +73,37 @@ async def test_unenforced_budget_passes_through_untouched() -> None:
     assert len(out.content) == 1
 
 
-async def test_scripted_harness_exempt_even_when_exhausted() -> None:
-    ctx = make_run_context(
-        tool_budget=ToolBudget(call_limit=1, calls=5), harness=AgentHarnessType.SCRIPTED
+async def test_scripted_cycles_and_the_hook_stay_uncounted() -> None:
+    """A scripted strategy's cycle, under a 3-call limit, and the cycle-start hook
+    run on inert ledgers: nothing counts or refuses their calls."""
+    strategy = make_strategy(
+        harness="scripted",
+        script_class="printer.scripted.dollar_cost_average:DollarCostAverage",
+        config={"symbol": "SPY", "amount": 100, "interval_days": 7},
     )
-    middleware, _, token = _setup(ctx)
-    call_next = RecordingCallNext(tool_result())
-
-    with patch("printer.mcp.auth.get_http_request", return_value=fake_request(token)):
-        out = await middleware.on_call_tool(call_ctx("fetch_webpage"), call_next)
-
-    assert call_next.calls == 1
-    assert ctx.tool_budget.calls == 5  # scripted runs are never counted
-    assert len(out.content) == 1
+    settings = make_settings(max_mcp_calls_per_cycle=3)
+    cycle = _build_run_context(
+        "c1",
+        "s1",
+        strategy,
+        settings,
+        harness_mock(AgentHarnessType.SCRIPTED),
+        settings.risk,
+        cycle_budgets(strategy, settings),
+        output_capture=OutputCapture(),
+        has_subagents=False,
+    )
+    hook = build_hook_context(make_strategy(), session_id="s1", settings=settings, run_id="h1")
+    for ctx in (cycle, hook):
+        middleware, _, token = _setup(ctx)
+        call_next = RecordingCallNext(tool_result())
+        with patch(
+            "printer.mcp.auth.get_http_request", return_value=fake_request(token, script=True)
+        ):
+            for _ in range(70):
+                await middleware.on_call_tool(call_ctx("fetch_webpage"), call_next)
+        assert call_next.calls == 70
+        assert ctx.tool_budget.to_metrics() is None
 
 
 async def test_call_budget_skips_char_accounting() -> None:

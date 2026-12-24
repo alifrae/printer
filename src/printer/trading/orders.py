@@ -52,7 +52,9 @@ def reserve_price(
 
 def check_price(order: OrderRequest, quote: Decimal | None, *, may_short: bool) -> Decimal | None:
     """Per-share price *order* is risk-checked and reserves at: the most it can fill
-    at, slippage aside. None when that takes the market's *quote* and there is none.
+    at, slippage aside. *quote* is the side of the market's quote the order
+    crosses (the ask for a buy, the bid for a sell); None when that is needed
+    and there is none.
 
     A buy fills at most at its limit. Without one it fills at the market once
     triggered, at the quote or at its stop if that is higher; a trailing stop

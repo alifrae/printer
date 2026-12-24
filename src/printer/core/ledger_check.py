@@ -14,7 +14,9 @@ tests. Each fill applies the USD fee and base-asset fee it journaled, and each
 fee correction moves realized by the fees it replaced minus the new ones.
 Fills recorded before fees were journaled carry none: the part of an order's
 ``total_fees`` the journals don't account for is its residual, subtracted from
-realized as a lump.
+realized as a lump. A replacement's ``total_fees`` opens with the fees of the
+fills it carried over, which the replaced order's journal holds: they are no
+part of its residual.
 
 A position whose fills all journaled their fees, and whose orders all carry a
 zero residual, replays the ledger's own operations, so it is compared exactly.
@@ -264,10 +266,10 @@ async def load_session_journals(store: TrackingStore, session_id: str) -> Sessio
 
 
 def _residuals(journals: SessionJournals, at: datetime | None) -> dict[str, list[Decimal]]:
-    """Each order's fees the fill and correction journals don't account for,
-    by symbol: every order's when *at* is None, else those landed by *at* —
-    at the order's last fill by then, or its ``filled_at`` without one (always
-    for orders filled before the fill journal)."""
+    """Each order's fees past those it opened with that the fill and correction
+    journals don't account for, by symbol: every order's when *at* is None,
+    else those landed by *at* — at the order's last fill by then, or its
+    ``filled_at`` without one (always for orders filled before the fill journal)."""
     accounted: dict[str, Decimal] = defaultdict(lambda: ZERO)
     filled_by_at: set[str] = set()
     for f in journals.fills:
@@ -285,7 +287,7 @@ def _residuals(journals: SessionJournals, at: datetime | None) -> dict[str, list
             or fee.filled_at is None
             or fee.filled_at <= at
         ):
-            residuals[fee.symbol].append(fee.fees - accounted[fee.order_id])
+            residuals[fee.symbol].append(fee.fees - fee.opening_fees - accounted[fee.order_id])
     return residuals
 
 

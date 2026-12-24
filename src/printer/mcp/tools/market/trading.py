@@ -153,9 +153,11 @@ async def place_stock_order(
 ) -> Order:
     """Place a stock order.
 
-    Sells reduce or close an existing long position. Selling beyond your held
-    quantity opens a short position only when your strategy's risk limits say
-    short selling is enabled; otherwise it is rejected.
+    Sells reduce or close an existing long position. When your strategy's risk
+    limits enable short selling, a sell with no shares held opens a short;
+    otherwise a sell beyond your holding is rejected. One order can't cross zero:
+    to flip long to short or short to long, close first, then open the other
+    side with a second order.
 
     For bracket orders (automatic take-profit + stop-loss), set order_class
     to "bracket" and provide both take_profit_limit_price and stop_loss_stop_price.

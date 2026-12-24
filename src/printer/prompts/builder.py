@@ -25,8 +25,10 @@ import structlog
 
 from printer.agents.sleep.watcher_spec import (
     FAST_PATH_CHECK_SECONDS,
+    ScriptSkip,
     WatcherSleepSummary,
     WatcherTriggerContext,
+    WatchScriptSummary,
 )
 from printer.config import RiskLimits
 from printer.core.risk import compute_risk_utilization
@@ -515,6 +517,14 @@ def _one_line(text: str) -> str:
 _VETOED_FIRES_SHOWN = 3
 _VETO_REASON_CLIP = 160
 _FAST_PATH_WATCHES_CLIP = 450
+_SCRIPT_NAME_CLIP = 100
+_SCRIPT_ERROR_CLIP = 300
+
+# Why a named watch script didn't run, as the agent reads it.
+_SCRIPT_SKIPPED: Mapping[ScriptSkip, str] = {
+    "no_scripts": "this deployment runs no scripts",
+    "outside_workspace": "name a file inside your workspace",
+}
 
 
 # Orders that died without executing — their stated claims never took effect.
@@ -1378,14 +1388,28 @@ def _format_watcher_summary(summary: WatcherSleepSummary) -> str:
 
     A check that failed observed no market state, so a window of those reads as
     unwatched rather than quiet — as does a window that ended before the first
-    check came due. The agent can't tell the difference otherwise.
+    check came due. The agent can't tell the difference otherwise. A watch
+    script's line follows; a script-only watch has only that line. Each line
+    speaks for its own source: a script that ran watched the window even when
+    the prompt went unchecked.
     """
+    script = (
+        _format_watch_script(summary.script, summary.duration_seconds, summary.prompt_watched)
+        if summary.script
+        else ""
+    )
+    if not summary.prompt_watched:
+        return script
     dur = format_duration(summary.duration_seconds, suffix="")
     syms = ", ".join(summary.symbols)
     checks = pluralize(summary.check_count, "check")
     watched = _join_clipped(summary.fast_path_watches, _FAST_PATH_WATCHES_CLIP)
     checked = f"checked about every {FAST_PATH_CHECK_SECONDS}s ({watched})"
-    unwatched = "No market monitoring occurred; treat this window as unwatched"
+    unwatched = (
+        "Your watch prompt went unchecked"
+        if summary.script and summary.script.completed
+        else "No market monitoring occurred; treat this window as unwatched"
+    )
 
     if summary.never_checked and summary.tier1_covers_prompt:
         line = (
@@ -1467,7 +1491,42 @@ def _format_watcher_summary(summary: WatcherSleepSummary) -> str:
         )
         for item in shown:
             line += f"\n  - {truncate(_one_line(item.proposed), _VETO_REASON_CLIP)}"
-    return line
+    return line + script
+
+
+def _format_watch_script(
+    script: WatchScriptSummary, duration_seconds: int, prompt_watched: bool
+) -> str:
+    """The watch script's line in a no-wake summary. With no run completed the
+    script observed nothing: alone, the window reads as unwatched; beside a
+    watched prompt, only the script's conditions do."""
+    name = f"Watch script `{truncate(_one_line(script.name), _SCRIPT_NAME_CLIP)}`"
+    if script.skipped is not None:
+        return f"\n{name} didn't run: {_SCRIPT_SKIPPED[script.skipped]}"
+    dur = format_duration(duration_seconds, suffix="")
+    runs = pluralize(script.completed + script.failed, "run")
+    last = ""
+    if script.last_error:
+        error = ", ".join(_one_line(ln) for ln in script.last_error.splitlines() if ln.strip())
+        last = f" (last: {truncate(error, _SCRIPT_ERROR_CLIP)})"
+    if not script.completed:
+        tally = (
+            f"{runs} over {dur}, all failed{last}"
+            if script.failed
+            else f"no run finished over {dur}"
+        )
+        unwatched = "its conditions" if prompt_watched else "the window"
+        return f"\n{name}: {tally}; treat {unwatched} as unwatched"
+    failed = f"; {script.failed} failed{last}" if script.failed else ""
+    line = f"\n{name}: {runs} over {dur}, no wake{failed}"
+    if script.last_output_at is None:
+        return line
+    age = format_age(script.last_output_at)
+    if not script.last_output:
+        return f"{line}. Last completed run printed nothing ({age})"
+    # Indented, so a line of the script's output can't pass for a prompt heading.
+    output = "".join(f"\n  {ln}".rstrip() for ln in script.last_output.splitlines())
+    return f"{line}. Last output ({age}):{output}"
 
 
 def _join_clipped(phrases: list[str], limit: int) -> str:

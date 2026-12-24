@@ -1,6 +1,7 @@
 """Shared order management and portfolio tools."""
 
 import asyncio
+from collections.abc import Sequence
 from typing import Annotated, Any
 
 import structlog
@@ -34,6 +35,7 @@ from printer.mcp.tools.market.execution import (
     CancelOutcome,
     build_account_from_vbook,
     cancel_and_record,
+    cancel_spread_and_record,
     record_broker_readback,
     refresh_linked_orders,
     require_session_order,
@@ -46,6 +48,7 @@ from printer.trading.models import (
     FILLED_ORDER_STATUSES,
     FINAL_ORDER_STATUSES,
     TERMINAL_ORDER_STATUSES,
+    OrderClass,
     Position,
     StrategyAccount,
 )
@@ -198,15 +201,26 @@ async def cancel_order(
     status, or a fill that landed before the cancel, comes with a warning. Canceling one leg of
     a bracket/OCO group cancels the others at the broker; linked_orders lists
     them with the status read back after this cancel — one still showing open
-    hasn't finalized yet.
+    hasn't finalized yet. A spread order cancels whole, by its ID or any leg's;
+    linked_orders lists its legs.
     """
     check_writable(ctx)
     state: BaseServerState = get_state(ctx)
-    order = await require_session_order(state, order_id)
-    order_id = order.order_id
+    order, legs = await _cancel_target(state, order_id)
+    spread_id = order.spread_group_id if legs else None
+    order_id = order_id if order_id == spread_id else order.order_id
 
     try:
-        outcome, cancel_sent = await _cancel_unless_final(state, order)
+        if legs:
+            outcomes = await cancel_spread_and_record(state, legs, logger)
+            spread_linked = [
+                LinkedOrderStatus(order_id=leg.order_id, status=o.status)
+                for leg, o in zip(legs, outcomes, strict=True)
+            ]
+            outcome = outcomes[[leg.order_id for leg in legs].index(order.order_id)]
+            cancel_sent = True
+        else:
+            outcome, cancel_sent = await _cancel_unless_final(state, order)
     except state.broker_errors as e:
         reason = state.format_broker_error(e)
         logger.warning("order_cancel_failed", order_id=order_id, error=reason)
@@ -219,6 +233,12 @@ async def cancel_order(
             else []
         )
         raise ToolError(_filled_cancel_error(order, cancel_sent, linked))
+    if outcome.refused:
+        logger.warning("order_cancel_refused", order_id=order_id, status=outcome.status)
+        raise ToolError(
+            f"Cancel order {order_id} again: the broker refused this cancel, and the order "
+            f"is still working ({outcome.status}). Its answer: {outcome.refusal}"
+        )
     warning: str | None
     if outcome.status not in TERMINAL_ORDER_STATUSES:
         warning = (
@@ -229,10 +249,31 @@ async def cancel_order(
         logger.warning("order_cancel_not_final", order_id=order_id, status=outcome.status)
     else:
         warning = _partial_fill_warning(order, outcome, cancel_sent)
-    linked = await refresh_linked_orders(state, order_id, logger)
+    if spread_id is not None:
+        note = (
+            f"The cancel covers the whole spread {spread_id}, not one leg: linked_orders "
+            "lists every leg."
+        )
+        warning = f"{warning} {note}" if warning else note
+        linked = spread_linked
+    else:
+        linked = await refresh_linked_orders(state, order_id, logger)
     return CancelStatus(
         status=outcome.status, order_id=order_id, warning=warning, linked_orders=linked
     )
+
+
+async def _cancel_target(state: BaseServerState, order_id: str) -> tuple[OrderLog, list[OrderLog]]:
+    """The order ``order_id`` names and, for a spread order or one of its legs, the
+    spread's legs. A spread's own ID names its first leg."""
+    _, session_id = require_session(state)
+    legs = await state.tracker.get_spread_legs(session_id, order_id)
+    if legs:
+        return legs[0], legs
+    order = await require_session_order(state, order_id)
+    if order.order_class != OrderClass.MLEG.value or order.spread_group_id is None:
+        return order, []
+    return order, await state.tracker.get_spread_legs(session_id, order.spread_group_id)
 
 
 async def _cancel_unless_final(
@@ -289,15 +330,15 @@ def _partial_fill_warning(order: OrderLog, outcome: CancelOutcome, cancel_sent: 
 
 @tool_spec(CANCEL, tags=CORE_TAG)
 async def cancel_all_orders(ctx: Context) -> CancelAllStatus:
-    """Cancel all of your open orders.
+    """Cancel all of your open orders, spread orders whole.
 
     Returns status 'canceled' when everything canceled, 'partial' otherwise.
-    count = orders canceled; failed_order_ids = cancels the broker rejected;
-    not_final_order_ids = cancels accepted but still finalizing — those orders
-    are still live; filled_order_ids = orders that filled before the cancel
-    landed (the fills stand); skipped_spread_order_ids = multi-leg spread
-    legs, which can't be canceled individually and are left open (day
-    time-in-force — they expire at market close).
+    Each spread leg counts as an order. count = orders canceled;
+    failed_order_ids = cancels the broker refused or never answered — those
+    orders may still be live, so cancel them again; not_final_order_ids =
+    cancels accepted but still finalizing — those orders are still live;
+    filled_order_ids = orders that filled before the cancel landed (the fills
+    stand).
     """
     check_writable(ctx)
     state: BaseServerState = get_state(ctx)
@@ -307,46 +348,53 @@ async def cancel_all_orders(ctx: Context) -> CancelAllStatus:
     open_orders = await state.virtual_book.get_session_orders(session_id, open_only=True)
     if not open_orders:
         return CancelAllStatus(status="canceled", count=0)
-    cancellable, skipped_legs = split_mleg_legs(open_orders)
-    skipped = [o.order_id for o in skipped_legs]
-    if skipped:
-        log.warning("cancel_all_skipped_mleg_legs", count=len(skipped), order_ids=skipped)
+    singles, spread_legs = split_mleg_legs(open_orders)
+    spreads: dict[str, list[OrderLog]] = {}
+    for leg in spread_legs:
+        spreads.setdefault(leg.spread_group_id or leg.order_id, []).append(leg)
+    groups = [[o] for o in singles] + list(spreads.values())
 
-    async def _cancel_one(order: OrderLog) -> CancelOutcome | None:
+    async def _cancel(group: list[OrderLog]) -> Sequence[CancelOutcome | None]:
+        """Cancel one order, or a spread's legs together; None for each when it failed."""
         try:
-            return await cancel_and_record(state, order, log)
+            if group[0].order_class == OrderClass.MLEG.value:
+                return await cancel_spread_and_record(state, group, log)
+            return [await cancel_and_record(state, group[0], log)]
         except state.broker_errors as e:
-            reason = state.format_broker_error(e)
-            log.warning("cancel_failed", order_id=order.order_id, error=reason)
-            return None
+            log.warning(
+                "cancel_failed", order_id=group[0].order_id, error=state.format_broker_error(e)
+            )
         except Exception as e:
-            log.warning("cancel_failed", order_id=order.order_id, error=error_text(e))
-            return None
+            log.warning("cancel_failed", order_id=group[0].order_id, error=error_text(e))
+        return [None] * len(group)
 
-    results = await asyncio.gather(*[_cancel_one(o) for o in cancellable])
+    results = await asyncio.gather(*(_cancel(g) for g in groups))
+    orders = [o for g in groups for o in g]
+    outcomes = [o for r in results for o in r]
     failed: list[str] = []
     not_final: list[str] = []
     filled: list[str] = []
     canceled = 0
-    for order, outcome in zip(cancellable, results, strict=True):
+    for order, outcome in zip(orders, outcomes, strict=True):
         if outcome is None:
             failed.append(order.order_id)
         elif outcome.status in FILLED_ORDER_STATUSES or outcome.filled_before_cancel:
             filled.append(order.order_id)
         elif outcome.status in TERMINAL_ORDER_STATUSES:
             canceled += 1
+        elif outcome.refused:
+            failed.append(order.order_id)
         else:
             not_final.append(order.order_id)
     if not_final:
         log.warning("cancel_all_not_final", order_ids=not_final)
-    clean = not (failed or not_final or filled or skipped)
+    clean = not (failed or not_final or filled)
     return CancelAllStatus(
         status="canceled" if clean else "partial",
         count=canceled,
         failed_order_ids=failed,
         not_final_order_ids=not_final,
         filled_order_ids=filled,
-        skipped_spread_order_ids=skipped,
     )
 
 

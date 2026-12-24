@@ -39,6 +39,7 @@ Stopping and restarts:
 """
 
 import asyncio
+import math
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -46,7 +47,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 import structlog
-from structlog.contextvars import bind_contextvars
+from structlog.contextvars import bind_contextvars, unbind_contextvars
 
 from printer.agents.sleep.health import SleepAgentHealth
 from printer.agents.sleep.watcher_spec import (
@@ -471,6 +472,8 @@ async def _strategy_loop(
                 since_last_attempt = int(time.monotonic() - last_attempt_start)
             last_attempt_start = time.monotonic()
             attempt_started_at = datetime.now(UTC)
+            # The last cycle's, bound by run_cycle; this one has no row yet.
+            unbind_contextvars("cycle_id", "cycle_number")
 
             await store.mark_session_running(session_id)
 
@@ -487,6 +490,7 @@ async def _strategy_loop(
             # so it stays aligned with get_cycle_events & co. A setup failure
             # spends an attempt without writing a row.
             cycle_number = await store.next_cycle_number(session_id)
+            bind_contextvars(cycle_number=cycle_number)
             log.info(
                 "cycle_starting",
                 cycle=cycle_number,
@@ -860,13 +864,14 @@ def compute_sleep_from_wake_at(
     *,
     _now: datetime | None = None,
 ) -> int:
-    """Compute sleep seconds from an absolute wake_at timestamp.
+    """Compute sleep seconds from an absolute wake_at timestamp, rounded up so the
+    session never wakes before it.
 
     Clamps to minimum 1 second if wake_at is in the past, and to
     _MAX_WAKE_AT_SLEEP (7 days) if too far in the future.
     """
     now = _now or datetime.now(UTC)
-    delta = int((wake_at - now).total_seconds())
+    delta = math.ceil((wake_at - now).total_seconds())
     if delta <= 0:
         log.warning("wake_at_in_past", wake_at=wake_at.isoformat(), delta=delta)
         return 1

@@ -30,7 +30,7 @@ from printer.support.sandbox_denials import DenialKind, DenialSource, classify
 from printer.support.types import AgentRole
 from tests.helpers import confined_settings, make_settings, sandbox_layout
 
-_SESSION_ROLES = [AgentRole.AGENT, AgentRole.HOOK]
+_SESSION_ROLES = [AgentRole.AGENT, AgentRole.HOOK, AgentRole.WATCH_SCRIPT]
 _ROLE_ROWS = [
     AgentRole.WATCHER,
     AgentRole.ADVISOR,

@@ -12,7 +12,7 @@ import pytest
 
 from printer.config import Settings
 from printer.core import cycle_hook
-from printer.core.cycle_hook import HOOK_FILENAME, CycleHookResult, run_cycle_start_hook
+from printer.core.cycle_hook import HOOK_FILENAME, CycleHookResult, ScriptRun, run_cycle_start_hook
 from printer.core.strategy import Strategy, load_strategy
 from printer.mcp.auth import compute_run_context_tools
 from printer.mcp.run_context import build_hook_context
@@ -368,7 +368,7 @@ def test_timed_out_output_keeps_overflow_markers() -> None:
         exited_before_timeout=True,
     )
 
-    lines = cycle_hook._format("partial", "", 0, out).splitlines()
+    lines = cycle_hook._format(ScriptRun("partial", "", 0, out)).splitlines()
 
     assert lines[:2] == ["partial", "[stdout exceeded 65536 bytes — process killed]"]
     assert "background process kept its output open" in lines[2]

@@ -1968,9 +1968,9 @@ class TestRequestBodies:
                         "timeout",
                     ): "Input should be a valid number, unable to parse string as a number",
                     ("role",): (
-                        "Input should be 'agent', 'script_agent', 'hook', 'watcher', 'advisor', "
-                        "'optimizer', 'dreamer', 'dreamer_screen', 'light_dreamer', 'ops_monitor', "
-                        "'summarize' or 'webprobe'"
+                        "Input should be 'agent', 'script_agent', 'hook', 'watch_script', "
+                        "'watcher', 'advisor', 'optimizer', 'dreamer', 'dreamer_screen', "
+                        "'light_dreamer', 'ops_monitor', 'summarize' or 'webprobe'"
                     ),
                 },
             ),

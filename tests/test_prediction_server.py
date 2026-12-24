@@ -844,7 +844,7 @@ class TestPlaceOrder:
         assert str(refused.value) == (
             "Risk check failed: Total exposure $1050.00 would exceed max_exposure $1000.00 "
             "(includes $600.00 reserved for the max loss of your working spread orders "
-            "until they fill or expire at the close)"
+            "— cancel any you no longer want, to free room)"
         )
         state.broker.submit_order.assert_not_called()
 

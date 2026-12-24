@@ -19,7 +19,13 @@ from printer.tracking.metrics import (
     win_loss_profile,
     win_rate,
 )
-from printer.tracking.models import FillEvent, OrderLog, PortfolioSnapshot, SettlementRecord
+from printer.tracking.models import (
+    FillEvent,
+    OrderFee,
+    OrderLog,
+    PortfolioSnapshot,
+    SettlementRecord,
+)
 
 
 def _make_order(
@@ -1900,8 +1906,8 @@ class TestWinLossProfile:
 class TestFeeSummary:
     def test_totals_and_drag(self) -> None:
         orders = [
-            _make_order(filled_qty=Decimal("10"), total_fees=Decimal("2")),
-            _make_order(side="sell", filled_qty=Decimal("10"), total_fees=Decimal("3")),
+            OrderFee("o1", "AAPL", Decimal("2"), None),
+            OrderFee("o2", "AAPL", Decimal("3"), None),
         ]
         # Net realized 95 → gross 100 → 5% drag.
         fees = fee_summary(orders, [_trip(pnl="95")])
@@ -1909,10 +1915,17 @@ class TestFeeSummary:
         assert fees.drag_pct == Decimal("5.0")
 
     def test_no_drag_when_gross_nonpositive(self) -> None:
-        orders = [_make_order(filled_qty=Decimal("10"), total_fees=Decimal("2"))]
-        fees = fee_summary(orders, [_trip(pnl="-50")])
+        fees = fee_summary([OrderFee("o1", "AAPL", Decimal("2"), None)], [_trip(pnl="-50")])
         assert fees.total_fees == Decimal("2.00")
         assert fees.drag_pct is None
+
+    def test_a_replacement_counts_fees_past_those_it_opened_with(self) -> None:
+        """The $0.25 it opened with are the replaced order's own."""
+        orders = [
+            OrderFee("s", "AAPL", Decimal("0.25"), None),
+            OrderFee("s2", "AAPL", Decimal("0.62"), None, opening_fees=Decimal("0.25")),
+        ]
+        assert fee_summary(orders, []).total_fees == Decimal("0.62")
 
 
 class TestSymbolAttribution:

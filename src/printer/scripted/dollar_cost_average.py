@@ -52,8 +52,7 @@ class DollarCostAverage(Script):
         )
         due = now + timedelta(days=self.cfg.interval_days)
         return CycleReport(
-            summary=f"Bought ${self.cfg.amount} of {self.cfg.symbol}: order {order.id}, "
-            f"{order.status}.",
+            summary=f"Placed a ${self.cfg.amount} {self.cfg.symbol} buy: order {order.id}.",
             next_cycle_plan=f"Next buy is due {due:%Y-%m-%d %H:%M} UTC.",
             wake_at=due.isoformat(),
         )

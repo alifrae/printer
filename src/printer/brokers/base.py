@@ -126,6 +126,8 @@ class Broker(Protocol):
         Returns the quantity the venue confirms it canceled (the unfilled
         remainder it took off its book), or None when it only accepted the
         request or had nothing to cancel — read the order back for its status.
+        A refusal raises the venue's error; a 422 may only mean the order
+        already ended.
         """
         ...
 

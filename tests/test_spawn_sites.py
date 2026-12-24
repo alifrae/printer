@@ -40,7 +40,7 @@ _SPAWN_METHODS = frozenset(
 
 _SITES = {
     # Confined: each runs through agent_spawn, parser_spawn or driver_env.
-    "core/cycle_hook.py:_run": "confined",
+    "core/cycle_hook.py:run_workspace_script": "confined",
     "harnesses/claude_agent_sdk.py:ClaudeAgentSdkHarness._run_agent": "confined",
     "harnesses/claude_agent_sdk.py:ClaudeAgentSdkHarness.complete": "confined",
     "harnesses/codex.py:CodexHarness.complete": "confined",

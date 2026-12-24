@@ -27,9 +27,7 @@ passes for every role — already-launched work was bounded by the delegate
 ceiling, and ``task_status(wait_seconds=N)`` is the only zero-turn way to
 wait for it.
 
-Scripted strategies bypass this middleware wholesale — no counting, no
-refusals: scripted runs are deterministic code whose call volume is by
-construction.
+A run with no limit set passes untouched.
 """
 
 from __future__ import annotations
@@ -42,7 +40,7 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from printer.mcp.auth import CORE_TAG, bearer_token_from_request, request_from_script
 from printer.mcp.middleware.refusal import ALWAYS_CALLABLE, refuse_tool_call
 from printer.mcp.tools.meta.background_tasks import BACKGROUND_TASK_TOOL_NAMES
-from printer.support.types import AgentHarnessType, AgentRole
+from printer.support.types import AgentRole
 
 if TYPE_CHECKING:
     from fastmcp.tools.base import ToolResult
@@ -90,12 +88,7 @@ class ToolBudgetMiddleware(Middleware):
             return await call_next(context)
         run_context = self._registry.lookup(token)
         board = self._registry.notices(token)
-        if (
-            run_context is None
-            or board is None
-            or not run_context.tool_budget.enforced
-            or run_context.harness == AgentHarnessType.SCRIPTED
-        ):
+        if run_context is None or board is None or not run_context.tool_budget.enforced:
             return await call_next(context)
 
         budget = run_context.tool_budget
@@ -117,14 +110,14 @@ class ToolBudgetMiddleware(Middleware):
         background-task collection always pass — collecting already-launched
         work whose reads the delegate ceiling already bounded, and the only
         zero-turn way to wait for it. Acting roles additionally keep writes
-        and own-state reads (``core``-tagged) — review roles don't, since
-        state reads are what their read budget bounds."""
+        and own-state reads (``core``-tagged) — review roles and watch
+        scripts don't, since state reads are what their budget bounds."""
         if tool_name in _BUDGET_EXEMPT:
             return False
         meta = self._registry.tool_catalog.get(tool_name)
         if meta is None or not meta.read_only_hint:
             return False
-        if run_context.role == AgentRole.DREAMER:
+        if run_context.role in (AgentRole.DREAMER, AgentRole.WATCH_SCRIPT):
             return True
         return CORE_TAG not in meta.tags
 

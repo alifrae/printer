@@ -6,7 +6,7 @@ from decimal import Decimal
 from typing import NamedTuple
 
 from printer.support.utils import ZERO, is_crypto_symbol, is_options_symbol, pluralize
-from printer.tracking.models import OrderLog, PortfolioSnapshot
+from printer.tracking.models import OrderFee, PortfolioSnapshot
 from printer.trading.prediction import is_prediction_vbook_symbol
 from printer.trading.sessions import trading_date
 
@@ -103,13 +103,14 @@ class FeeSummary(NamedTuple):
     drag_pct: Decimal | None  # fees / (net realized + fees); None when gross <= 0
 
 
-def fee_summary(orders: list[OrderLog], rts: list[RoundTrip]) -> FeeSummary:
-    """Gross fee dollars across filled orders plus drag vs gross realized P&L.
+def fee_summary(fees: list[OrderFee], rts: list[RoundTrip]) -> FeeSummary:
+    """Fee dollars every order took plus drag vs gross realized P&L.
 
-    Fees cover every filled order (open positions included); the drag
-    denominator is realized-only, so treat it as a gauge, not accounting.
+    A replacement's fees count past those it opened with, which the order it
+    replaced took. Fees cover open positions too; the drag denominator is
+    realized-only, so treat it as a gauge, not accounting.
     """
-    total = sum((o.total_fees for o in orders if o.filled_qty), ZERO).quantize(Decimal("0.01"))
+    total = sum((f.fees - f.opening_fees for f in fees), ZERO).quantize(Decimal("0.01"))
     gross = sum((rt.pnl for rt in rts), ZERO) + total
     drag = (total / gross * 100).quantize(Decimal("0.1")) if total > 0 and gross > 0 else None
     return FeeSummary(total, drag)

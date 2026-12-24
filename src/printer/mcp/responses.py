@@ -554,7 +554,6 @@ class CancelAllStatus(BaseModel):
     failed_order_ids: list[str] = []
     not_final_order_ids: list[str] = []
     filled_order_ids: list[str] = []
-    skipped_spread_order_ids: list[str] = []
 
 
 class ExitType(StrEnum):

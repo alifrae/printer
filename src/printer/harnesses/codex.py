@@ -38,6 +38,7 @@ from printer.harnesses.base import (
 )
 from printer.harnesses.models import OPENAI_WEB_SEARCH_TOOL
 from printer.harnesses.openai_common import estimate_openai_cost, openai_web_search_text
+from printer.mcp.middleware.submit_schema import report_schema
 from printer.mcp.run_context import McpConfig
 from printer.support.codex_auth import last_refresh, refreshed_in_the_future
 from printer.support.paths import CODEX_RUNS_DIR, atomic_write_bytes, codex_auth_path, read_beneath
@@ -448,7 +449,9 @@ class CodexHarness:
         # a raw-text run (no model) asks for none.
         schema_args: list[str] = []
         if output_model is not None:
-            schema = output_model.model_json_schema()
+            schema = report_schema(
+                output_model, unrestricted=tool_access is ToolAccess.UNRESTRICTED
+            )
             _openai_strict_required(schema)
             schema_path = config_dir_path / "schema.json"
             schema_path.write_text(json.dumps(schema))

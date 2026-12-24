@@ -561,7 +561,8 @@ class AlpacaClient(AsyncHttpClient):
         if stop_price is not None:
             body["stop_price"] = str(stop_price)
         if trail_percent is not None:
-            body["trail_percent"] = str(trail_percent)
+            # The replace body's trailing field is `trail`, in the order's own trail unit.
+            body["trail"] = str(trail_percent)
         if time_in_force is not None:
             body["time_in_force"] = time_in_force.value
         if client_order_id is not None:
@@ -620,16 +621,8 @@ class AlpacaClient(AsyncHttpClient):
     # or confusing error states. Let the caller handle failures explicitly.
     async def cancel_order(self, order_id: str) -> None:
         """Request a cancel. Alpaca accepts it without confirming the order is off
-        the book (it can sit in pending_cancel), so nothing is confirmed here."""
+        the book (it can sit in pending_cancel), so nothing is confirmed here. A
+        refusal raises: its 422 covers both an order already canceling or ended and
+        one that can't be canceled, which only a read of the order tells apart."""
         self._log.info("canceling_order", order_id=order_id)
-        try:
-            await self._request("DELETE", f"/v2/orders/{order_id}")
-        except AlpacaAPIError as e:
-            # 422 on a cancel means the order is already canceling or in a
-            # terminal state (a benign double-cancel race) — treat as a no-op;
-            # the caller re-reads the order's real status afterward, which is
-            # what surfaces a cancel stuck in pending_cancel.
-            if e.status_code == 422:
-                self._log.info("cancel_order_noop", order_id=order_id)
-                return
-            raise
+        await self._request("DELETE", f"/v2/orders/{order_id}")

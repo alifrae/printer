@@ -201,6 +201,29 @@ class TestFillOrder:
         assert (rt.direction, rt.entry_order_id, rt.exit_order_id) == ("short", "z-sell", "a-buy")
         assert replay.actions == {"z-sell": "short", "a-buy": "cover"}
 
+    async def test_a_replacement_is_labelled_by_the_fills_it_took(
+        self, tracking_store: TrackingStore, vbook: VirtualBook
+    ) -> None:
+        """Its filled_qty counts the 6 it carried over; its own 4 all cover."""
+        await _trade(vbook, "short", "AAPL", SELL, "10", "100")
+        await _order(vbook, "c1", "AAPL", BUY, "10")
+        await _fill(vbook, "c1", "6", "95")
+        original = await tracking_store.get_session_order("c1")
+        assert original is not None
+        await vbook.record_replacement(
+            original, "c2", "ptr-c2", qty=Decimal("10"), order_type="limit",
+            limit_price=Decimal("94"), stop_price=None, trail_percent=None, time_in_force="day",
+            expires_at=None, extended_hours=False, cycle_id=None, risk_price=None,
+            filled_qty=Decimal("6"), filled_avg_price=Decimal("95"), total_fees=Decimal("0"),
+        )  # fmt: skip
+        await _fill(vbook, "c2", "10", "94.60")
+
+        assert (await _replay(tracking_store)).actions == {
+            "short": "short",
+            "c1": "cover",
+            "c2": "cover",
+        }
+
     async def test_partial_fill_then_cancel_counts_filled_only(
         self, tracking_store: TrackingStore, vbook: VirtualBook
     ) -> None:

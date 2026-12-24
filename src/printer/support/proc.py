@@ -10,6 +10,8 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from printer.support.utils import cancel_and_gather
+
 # Process-group tree-kill is POSIX-only.
 POSIX = sys.platform != "win32"
 
@@ -44,12 +46,18 @@ async def drain_capped(
     into.extend(extra)
     if on_overflow is not None:
         on_overflow()
-        # Discard to EOF: a pipe paused on a full buffer never sees EOF, and the
-        # stdlib loop's proc.wait() waits on every pipe. The caller's timeout bounds
-        # this if a process outside the killed group still holds the pipe.
-        while await stream.read(65536):
-            pass
+        # The caller's timeout bounds this if a process outside the killed group
+        # still holds the pipe.
+        await _discard(stream)
     return bytes(into), True
+
+
+async def _discard(stream: asyncio.StreamReader | None) -> None:
+    """Read *stream* to EOF, keeping nothing: a pipe paused on a full buffer never
+    reads its EOF, and the stdlib loop's ``proc.wait()``, begun before the exit is
+    handled, waits for every pipe's (uvloop's returns at the exit)."""
+    while stream is not None and await stream.read(65536):
+        pass
 
 
 def kill_process_tree(proc: asyncio.subprocess.Process) -> None:
@@ -117,8 +125,17 @@ async def run_capped(
 
     async def _kill_and_reap() -> None:
         kill_process_tree(proc)
-        with contextlib.suppress(Exception):
-            await proc.wait()
+        # Beside the wait, not before it: once the exit is handled the wait returns at
+        # once, and a discard would wait on any process outside the group holding a pipe.
+        readers = [
+            asyncio.create_task(_discard(proc.stdout)),
+            asyncio.create_task(_discard(proc.stderr)),
+        ]
+        try:
+            with contextlib.suppress(Exception):
+                await proc.wait()
+        finally:
+            await cancel_and_gather(*readers)
 
     try:
         async with asyncio.timeout(timeout):

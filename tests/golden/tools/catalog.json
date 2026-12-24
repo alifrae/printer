@@ -30,7 +30,7 @@
     }
   },
   "cancel_all_orders": {
-    "description": "Cancel all of your open orders.\n\nReturns status 'canceled' when everything canceled, 'partial' otherwise.\ncount = orders canceled; failed_order_ids = cancels the broker rejected;\nnot_final_order_ids = cancels accepted but still finalizing \u2014 those orders\nare still live; filled_order_ids = orders that filled before the cancel\nlanded (the fills stand); skipped_spread_order_ids = multi-leg spread\nlegs, which can't be canceled individually and are left open (day\ntime-in-force \u2014 they expire at market close).",
+    "description": "Cancel all of your open orders, spread orders whole.\n\nReturns status 'canceled' when everything canceled, 'partial' otherwise.\nEach spread leg counts as an order. count = orders canceled;\nfailed_order_ids = cancels the broker refused or never answered \u2014 those\norders may still be live, so cancel them again; not_final_order_ids =\ncancels accepted but still finalizing \u2014 those orders are still live;\nfilled_order_ids = orders that filled before the cancel landed (the fills\nstand).",
     "input_schema": {
       "additionalProperties": false,
       "properties": {},
@@ -38,7 +38,7 @@
     }
   },
   "cancel_order": {
-    "description": "Cancel a specific order by its ID.\n\nReturns the order's post-cancel status \u2014 normally 'canceled'. A non-final\nstatus, or a fill that landed before the cancel, comes with a warning. Canceling one leg of\na bracket/OCO group cancels the others at the broker; linked_orders lists\nthem with the status read back after this cancel \u2014 one still showing open\nhasn't finalized yet.",
+    "description": "Cancel a specific order by its ID.\n\nReturns the order's post-cancel status \u2014 normally 'canceled'. A non-final\nstatus, or a fill that landed before the cancel, comes with a warning. Canceling one leg of\na bracket/OCO group cancels the others at the broker; linked_orders lists\nthem with the status read back after this cancel \u2014 one still showing open\nhasn't finalized yet. A spread order cancels whole, by its ID or any leg's;\nlinked_orders lists its legs.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -2232,7 +2232,7 @@
     }
   },
   "place_stock_order": {
-    "description": "Place a stock order.\n\nSells reduce or close an existing long position. Selling beyond your held\nquantity opens a short position only when your strategy's risk limits say\nshort selling is enabled; otherwise it is rejected.\n\nFor bracket orders (automatic take-profit + stop-loss), set order_class\nto \"bracket\" and provide both take_profit_limit_price and stop_loss_stop_price.\nBracket legs are managed by the broker as linked child orders. Legs inherit the\nparent's time_in_force and it cannot be changed after placement \u2014 a 'day'\nbracket's exit legs expire at market close with it, leaving the position\nunprotected. After the parent fills, the SL leg sits at status=\"held\" (armed,\nbroker monitors price server-side) while the TP leg shows status=\"new\" \u2014 both\nare active. Adjust a leg's price with replace_stock_order; canceling any one\norder in the group cancels the rest.\n\nOCO attaches a take-profit + stop-loss exit pair to a position you already hold\n(no entry leg). Use order_type=\"limit\" with limit_price as the take-profit and\nstop_loss_stop_price as the stop; take_profit_limit_price defaults to limit_price.",
+    "description": "Place a stock order.\n\nSells reduce or close an existing long position. When your strategy's risk\nlimits enable short selling, a sell with no shares held opens a short;\notherwise a sell beyond your holding is rejected. One order can't cross zero:\nto flip long to short or short to long, close first, then open the other\nside with a second order.\n\nFor bracket orders (automatic take-profit + stop-loss), set order_class\nto \"bracket\" and provide both take_profit_limit_price and stop_loss_stop_price.\nBracket legs are managed by the broker as linked child orders. Legs inherit the\nparent's time_in_force and it cannot be changed after placement \u2014 a 'day'\nbracket's exit legs expire at market close with it, leaving the position\nunprotected. After the parent fills, the SL leg sits at status=\"held\" (armed,\nbroker monitors price server-side) while the TP leg shows status=\"new\" \u2014 both\nare active. Adjust a leg's price with replace_stock_order; canceling any one\norder in the group cancels the rest.\n\nOCO attaches a take-profit + stop-loss exit pair to a position you already hold\n(no entry leg). Use order_type=\"limit\" with limit_price as the take-profit and\nstop_loss_stop_price as the stop; take_profit_limit_price defaults to limit_price.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -3298,6 +3298,20 @@
                       "description": "What to watch for, in natural language. Can be price/level triggers, one of your resting orders filling (e.g. a stop-loss or take-profit) or reaching a final status (a cancel completing, a day order expiring unfilled), news events, macro/geopolitical developments, or anything checkable via tools (quotes, ticker news, web search). Be specific \u2014 state conditions literally so the check doesn't trigger ambiguously.",
                       "title": "Prompt",
                       "type": "string"
+                    },
+                    "script": {
+                      "default": "",
+                      "description": "Workspace Python file run every script_seconds while you sleep. A stdout line starting `WAKE:` wakes you with that run's output.",
+                      "title": "Script",
+                      "type": "string"
+                    },
+                    "script_seconds": {
+                      "default": 300,
+                      "description": "Seconds between script runs.",
+                      "maximum": 21600,
+                      "minimum": 30,
+                      "title": "Script Seconds",
+                      "type": "integer"
                     },
                     "symbols": {
                       "description": "Tickers for the watcher to focus on when fetching quotes/news. Leave empty for news/macro watches not tied to specific tickers.",

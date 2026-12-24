@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 
 import pytest
 
@@ -15,6 +16,7 @@ from printer.agents.sleep.watcher_spec import (
     VetoedFire,
     WatcherSleepSummary,
     WatcherTriggerContext,
+    WatchScriptSummary,
 )
 from printer.config import RiskLimits
 from printer.harnesses.base import OWN_ERROR_TYPES
@@ -39,6 +41,7 @@ from printer.prompts.builder import (
     _format_option_greeks,
     _format_positions,
     _format_sleep_window,
+    _format_watcher_summary,
     _position_unit,
     format_universe_enrichment,
 )
@@ -830,6 +833,117 @@ class TestBuildCyclePrompt:
     def test_no_watcher_summary_no_watcher_line(self) -> None:
         ctx = cycle_prompt(live=LiveCycleState(market_clock=None, account=self._make_account()))
         assert "Watcher:" not in ctx
+
+    @pytest.mark.parametrize(
+        ("script", "line"),
+        [
+            pytest.param(
+                {
+                    "completed": 45,
+                    "failed": 2,
+                    "last_error": "exited 1\nKeyError: 'bars'",
+                    "last_output": "SPY 10:30 599.40\nno close above 600",
+                },
+                ": 47 runs over 3h 10m, no wake; 2 failed (last: exited 1, KeyError: 'bars')."
+                " Last output (2m ago):\n  SPY 10:30 599.40\n  no close above 600",
+                id="quiet",
+            ),
+            pytest.param(
+                {"completed": 3, "last_output": ""},
+                ": 3 runs over 3h 10m, no wake. Last completed run printed nothing (2m ago)",
+                id="printed-nothing",
+            ),
+            pytest.param(
+                {"failed": 12, "last_error": "exited 1\nKeyError: 'bars'"},
+                ": 12 runs over 3h 10m, all failed (last: exited 1, KeyError: 'bars');"
+                " treat the window as unwatched",
+                id="all-failed",
+            ),
+            pytest.param(
+                {},
+                ": no run finished over 3h 10m; treat the window as unwatched",
+                id="none-finished",
+            ),
+            pytest.param(
+                {"skipped": "no_scripts"},
+                " didn't run: this deployment runs no scripts",
+                id="no-scripts",
+            ),
+            pytest.param(
+                {"skipped": "outside_workspace"},
+                " didn't run: name a file inside your workspace",
+                id="outside-workspace",
+            ),
+        ],
+    )
+    def test_watch_script_line(self, script: dict[str, Any], line: str) -> None:
+        output_at = datetime.now(UTC) - timedelta(minutes=2) if "last_output" in script else None
+        summary = WatcherSleepSummary(
+            check_count=0,
+            duration_seconds=11400,
+            symbols=[],
+            prompt_watched=False,
+            script=WatchScriptSummary(name="watch.py", last_output_at=output_at, **script),
+        )
+        assert _format_watcher_summary(summary) == f"\nWatch script `watch.py`{line}"
+
+    @pytest.mark.parametrize(
+        ("judgment", "script", "lines"),
+        [
+            pytest.param(
+                {"check_count": 0},
+                {"completed": 3, "last_output": "SPY 5m close 599.10"},
+                "Watcher: armed, but the window (15m) ended before the first judgment check came"
+                " due (poll interval 30m). Your watch prompt went unchecked (intended: SPY). Size"
+                " poll_seconds comfortably within your sleep if you want judgment checks\n"
+                "Watch script `watch.py`: 3 runs over 15m, no wake. Last output (60s ago):\n"
+                "  SPY 5m close 599.10",
+                id="script-ran-prompt-unchecked",
+            ),
+            pytest.param(
+                {"check_count": 2, "error_count": 2},
+                {"completed": 3, "last_output": "SPY 5m close 599.10"},
+                "Watcher: 2 checks attempted over 15m — none completed. Your watch prompt went"
+                " unchecked (intended: SPY)\n"
+                "Watch script `watch.py`: 3 runs over 15m, no wake. Last output (60s ago):\n"
+                "  SPY 5m close 599.10",
+                id="script-ran-checks-failed",
+            ),
+            pytest.param(
+                {"check_count": 2},
+                {"failed": 12, "last_error": "exited 1\nKeyError: 'bars'"},
+                "Watcher: ran 2 checks over 15m, no trigger (watched: SPY)\n"
+                "Watch script `watch.py`: 12 runs over 15m, all failed (last: exited 1,"
+                " KeyError: 'bars'); treat its conditions as unwatched",
+                id="checks-ran-script-failed",
+            ),
+            pytest.param(
+                {
+                    "check_count": 0,
+                    "tier1_covers_prompt": True,
+                    "fast_path_watches": ["order abc fills"],
+                },
+                {"failed": 12, "last_error": "exited 1\nKeyError: 'bars'"},
+                "Watcher: no trigger over 15m — every watch condition was on the fast path,"
+                " checked about every 30s (order abc fills); no judgment checks came due\n"
+                "Watch script `watch.py`: 12 runs over 15m, all failed (last: exited 1,"
+                " KeyError: 'bars'); treat its conditions as unwatched",
+                id="fast-path-ran-script-failed",
+            ),
+        ],
+    )
+    def test_watch_script_and_prompt_lines_each_speak_for_their_own_watch(
+        self, judgment: dict[str, Any], script: dict[str, Any], lines: str
+    ) -> None:
+        output_at = datetime.now(UTC) - timedelta(seconds=60) if "last_output" in script else None
+        summary = WatcherSleepSummary(
+            duration_seconds=900,
+            symbols=["SPY"],
+            poll_seconds=1800,
+            script=WatchScriptSummary(name="watch.py", last_output_at=output_at, **script),
+            **judgment,
+        )
+        assert _format_watcher_summary(summary) == f"\n{lines}"
 
     def test_portfolio_state_shown_when_empty(self) -> None:
         ctx = cycle_prompt(

@@ -38,6 +38,9 @@
         <a href="/watchers/{{ w.id }}">details &rarr;</a>
     </div>
     <p class="clamp-lines" style="margin:0.5rem 0;">{{ w.prompt }}</p>
+    {# The watchers row doesn't store the script; the report that set it does. #}
+    {% set w_spec = (structured.get('watcher') if w.cycle_id == latest_cycle_id else none) or {} %}
+    {% if w_spec.get('script') %}<p class="dim" style="margin:0.5rem 0;">Script <code>{{ w_spec.script }}</code> every {{ w_spec.script_seconds | duration }}</p>{% endif %}
     {% if latest_check %}
     <div class="tool-detail" style="margin:0.5rem 0;">
         <small class="dim">Latest check:</small>

@@ -664,18 +664,22 @@ def build_hook_context(
     session_id: str,
     settings: Settings,
     run_id: str,
+    role: AgentRole = AgentRole.HOOK,
+    tool_budget: ToolBudget | None = None,
 ) -> AgentRunContext:
-    """Build the read-only identity for the agent's cycle-start hook, which
-    calls MCP tools before the cycle starts.
+    """Build the read-only identity for a workspace script the agent wrote: the
+    cycle-start hook, or (*role* WATCH_SCRIPT) the watch script its sleep runs.
 
     ``harness=SCRIPTED`` because the consumer is code, not an LLM — notice
     blocks stay out of tool results (see ``RunNotices.for_context``). Being
     read-only also hides the LLM spawner (run_agent), which isn't a read-only
-    tool. ``cycle_id`` is None — the cycle row doesn't exist yet.
+    tool. ``cycle_id`` is None: the hook runs before its cycle row exists, and
+    a watch script's calls stay off the cycle it sleeps after.
 
-    The HOOK role keys tool visibility (``hidden_for_roles``), deliberately
-    letting the hook read running memory, unlike the main agent; *run_id* is
-    its ``agent_runs`` row, so its calls persist attributably.
+    The role keys tool visibility (``hidden_for_roles``), deliberately letting
+    these scripts read running memory, unlike the main agent; *run_id* is the
+    run's ``agent_runs`` row, so its calls persist attributably. No
+    *tool_budget* leaves the run uncounted.
     """
     return AgentRunContext(
         **strategy_run_fields(strategy),
@@ -684,11 +688,12 @@ def build_hook_context(
         read_only=True,
         risk_overrides=strategy.risk or RiskLimits(),
         unrestricted=False,
-        role=AgentRole.HOOK,
+        role=role,
         run_id=run_id,
         harness=AgentHarnessType.SCRIPTED,
         model=resolved_agent_model(strategy.model, strategy.harness, settings.models),
         effort="low",
+        tool_budget=ToolBudget() if tool_budget is None else tool_budget,
     )
 
 

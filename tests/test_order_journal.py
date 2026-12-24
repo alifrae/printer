@@ -508,6 +508,9 @@ async def _script(store: TrackingStore, alpaca: AlpacaBroker) -> None:
         extended_hours=False,
         cycle_id=None,
         risk_price=None,
+        filled_qty=Decimal("0"),
+        filled_avg_price=None,
+        total_fees=Decimal("0"),
     )
     broker.show(
         "sell",

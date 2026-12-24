@@ -3,7 +3,9 @@
 When an agent finishes a cycle it can attach a WatcherSpec describing market
 conditions to monitor.  During sleep the sleep phase polls those conditions
 via a lightweight agent with read-only tools and wakes the main agent early
-if any condition is met.
+if any condition is met. A spec can also name a watch script in the session
+workspace, run on a timer with the cycle-start hook's read-only tools, whose
+``WAKE:`` line wakes the agent.
 
 Public API (used by the sleep phase / prompts / models):
     sleep_with_watcher()    — sleep under the agent's watcher
@@ -16,6 +18,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, timedelta
+from pathlib import PurePosixPath
 from typing import TypedDict, Unpack
 
 from pydantic import BaseModel, Field
@@ -47,17 +50,27 @@ from printer.agents.sleep.trigger_eval import (
 )
 from printer.agents.sleep.watcher_spec import (
     FAST_PATH_CHECK_SECONDS,
+    WATCH_SCRIPT_CALL_LIMIT,
     AdvisorConsult,
+    ScriptSkip,
     VetoedFire,
     WatcherCheckResult,
     WatcherSleepSummary,
     WatcherSpec,
     WatcherTriggerContext,
+    WatchScriptSummary,
 )
 from printer.config import Settings
+from printer.core.cycle_hook import RunRecord, ScriptRun, run_workspace_script
 from printer.core.services import SessionServices
+from printer.core.strategy import Strategy
 from printer.harnesses.base import AgentHarness
-from printer.mcp.run_context import AgentRunContext, RunContextRegistry
+from printer.mcp.run_context import (
+    AgentRunContext,
+    RunContextRegistry,
+    ToolBudget,
+    build_hook_context,
+)
 from printer.mcp.tools.meta.advisor import (
     AdvisorOverride,
     PriorVerdict,
@@ -67,6 +80,8 @@ from printer.mcp.tools.meta.advisor import (
 from printer.prompts.template import render
 from printer.support.alerts import AlertEvent, AlertManager
 from printer.support.backoff import exponential_backoff
+from printer.support.paths import SCRIPT_FAILURE_PREFIX, ensure_session_workspace
+from printer.support.text import truncate
 from printer.support.types import AgentHarnessType, AgentRole, FeedSource
 from printer.support.utils import (
     DATETIME_FORMAT_FULL,
@@ -76,7 +91,7 @@ from printer.support.utils import (
     generate_id,
     pluralize,
 )
-from printer.tracking.models import ToolCallRecord, WatcherCheckStatus
+from printer.tracking.models import AgentRunStatus, ToolCallRecord, WatcherCheckStatus
 from printer.tracking.store import TrackingStore
 from printer.trading.models import Quote
 
@@ -139,6 +154,14 @@ _VERIFY_TIER1_QUESTION = (
 # properly binding cooldown yields ~2/hour/trigger, so this only trims long sleeps.
 _TIER1_VETO_HISTORY_SHOWN = 8
 
+# A watch script's stdout line that asks for a wake.
+_WAKE_PREFIX = "WAKE:"
+# Bounds on what a watch-script run hands on: its wake line and stderr's last
+# line, the wake's output snapshot, and the output a quiet window's summary keeps.
+_SCRIPT_LINE_CHARS = 300
+_SCRIPT_WAKE_OUTPUT_CHARS = 4_000
+_SCRIPT_LAST_OUTPUT_CHARS = 2_000
+
 
 def _quote_book(quote: Quote) -> str:
     return f"bid {quote.bid_price} x {quote.bid_size} / ask {quote.ask_price} x {quote.ask_size}"
@@ -198,6 +221,53 @@ def _advisor_consult(call: ToolCallRecord) -> AdvisorConsult | None:
     except ValueError:
         return None
     return AdvisorConsult(question=question, advice=advice, at=call.timestamp)
+
+
+def _script_skip(script: str, settings: Settings) -> ScriptSkip | None:
+    """Why the watch script *script* can't run here, or None when it can. The
+    name must stay inside the workspace: relative, with no ``..``."""
+    if not settings.unrestricted:
+        return "no_scripts"
+    path = PurePosixPath(script)
+    if path.is_absolute() or ".." in path.parts or path == PurePosixPath("."):
+        return "outside_workspace"
+    return None
+
+
+def _wake_line(run: ScriptRun) -> str | None:
+    """The run's first stdout line starting ``WAKE:``, clipped; None when it
+    printed none or failed."""
+    if run.failed:
+        return None
+    line = next((ln for ln in run.stdout.splitlines() if ln.startswith(_WAKE_PREFIX)), None)
+    return None if line is None else truncate(line, _SCRIPT_LINE_CHARS)
+
+
+def _watch_run_record(run: ScriptRun) -> RunRecord:
+    """A watch run's row: whether it asked for a wake, and a failure's error with
+    any output cap it passed and stderr's last line (a traceback's exception)
+    added."""
+    result_json = run.result_json(wake=_wake_line(run) is not None)
+    if run.error is None:
+        return result_json, None
+    lines = [*run.error.splitlines(), *run.overflows]
+    last = truncate(run.stderr.splitlines()[-1], _SCRIPT_LINE_CHARS) if run.stderr else ""
+    return result_json, "\n".join([*lines, last] if last and last not in lines else lines)
+
+
+def _last_lines(text: str, limit: int) -> str:
+    """The whole lines that end *text*, as many as fit in *limit* chars; a last
+    line longer than that alone, clipped."""
+    lines = text.splitlines()
+    kept, size = 0, -1
+    for line in reversed(lines):
+        size += len(line) + 1
+        if size > limit:
+            break
+        kept += 1
+    if kept == 0 and lines:
+        return truncate(lines[-1], limit)
+    return "\n".join(lines[len(lines) - kept :])
 
 
 def _manual_wake_context() -> WatcherTriggerContext:
@@ -275,14 +345,15 @@ async def sleep_without_watcher(
 @dataclass(frozen=True)
 class WatcherConfig:
     """The watcher one sleep window runs: the agent's spec, the run context its
-    checks derive from, the agents they run on, and where the previous
-    watcher left off."""
+    checks derive from, the agents they run on, the strategy its watch script
+    runs for, and where the previous watcher left off."""
 
     spec: WatcherSpec
     run_context: AgentRunContext
     harness: AgentHarness
     advisor_harness: AgentHarness
     optimizer_harness: AgentHarness
+    strategy: Strategy
     # The previous watcher's last check, seeding the first check's "Previous Check".
     initial_summary: str = ""
     initial_summary_timestamp: datetime | None = None
@@ -319,9 +390,9 @@ class _WatcherSession:
     advisor vetoes.
 
     It runs the window's poll loop (``watch``), its LLM checks, the Tier-1
-    fast path and the feed loops. ``sleep_with_watcher`` owns setup and
-    teardown: the optimizer pass, the watcher row, the Tier-1 clients and the
-    feed tasks' lifetime.
+    fast path, the feed loops and the watch script's loop. ``sleep_with_watcher``
+    owns setup and teardown: the optimizer pass, the watcher row, the Tier-1
+    clients and the loop tasks' lifetime.
     """
 
     config: WatcherConfig
@@ -365,12 +436,18 @@ class _WatcherSession:
     # the suppression entry above: an un-cross re-arms the trigger but doesn't make
     # the earlier verdicts wrong.
     tier1_veto_history: dict[int, deque[PriorVerdict]] = dataclass_field(default_factory=dict)
-    # First feed-loop fire wins. Its ctx is written before the event is set and
-    # neither is cleared: the event only wakes the poll loop, which reads the ctx.
-    feed_fire_event: asyncio.Event = dataclass_field(default_factory=asyncio.Event)
-    feed_fire_ctx: WatcherTriggerContext | None = None
+    # First fire from a feed loop or the script loop wins. Its ctx is written
+    # before the event is set and neither is cleared: the event only wakes the
+    # poll loop, which reads the ctx.
+    fire_event: asyncio.Event = dataclass_field(default_factory=asyncio.Event)
+    fire_ctx: WatcherTriggerContext | None = None
     # Candidate ids any feed loop has claimed (see feed_loop).
     feed_seen_candidates: set[str] = dataclass_field(default_factory=set)
+    # False for a script-only watch: no judgment checks run.
+    prompt_watched: bool = True
+    # The last completed watch-script run's closing output, and when it ended.
+    script_output: str | None = None
+    script_output_at: datetime | None = None
 
     async def run_llm_check(self, remaining: float) -> WatcherTriggerContext | None:
         """Run one LLM watcher check; persist it; return a trigger iff it fired.
@@ -605,7 +682,7 @@ class _WatcherSession:
 
     async def watch(self, t1_clients: TierOneClients) -> WatcherTriggerContext | None:
         """Watch the window: a Tier-1 pass at once and on its interval, an LLM
-        check whenever one comes due, and wake and feed events in between. Each
+        check whenever one comes due, and wake and loop fires in between. Each
         turn reads the exits first, so a wake or fire that lands during a pass
         or a check ends the window as soon as it returns. Returns the first fire
         or manual wake; None once the window ends or a stop is requested.
@@ -618,7 +695,7 @@ class _WatcherSession:
         wait_events = [
             self.stop_requested,
             *([self.wake] if self.wake is not None else []),
-            self.feed_fire_event,
+            self.fire_event,
         ]
         check_due = self._next_poll_deadline(self.config.poll_anchor)
         tier1_due = datetime.now(UTC)
@@ -626,7 +703,7 @@ class _WatcherSession:
             trigger = _check_manual_wake(self.wake, self.log)
             if trigger is not None:
                 return trigger
-            if (ctx := self.feed_fire_ctx) is not None:
+            if (ctx := self.fire_ctx) is not None:
                 return ctx
             remaining = _wall_remaining(self.wall_deadline)
             if remaining <= 0:
@@ -640,13 +717,13 @@ class _WatcherSession:
                 tier1_due = datetime.now(UTC) + interval
                 continue
             # Too late to start a check: watch the rest of the window without one.
-            can_check = remaining > _MIN_REMAINING_FOR_CHECK
+            can_check = self.prompt_watched and remaining > _MIN_REMAINING_FOR_CHECK
             if can_check and now >= check_due:
                 trigger = await self.run_llm_check(remaining)
                 if trigger is not None:
                     return trigger
-                # A feed fire during the check wins over a wake that also landed then.
-                if (ctx := self.feed_fire_ctx) is not None:
+                # A loop's fire during the check wins over a wake that also landed then.
+                if (ctx := self.fire_ctx) is not None:
                     return ctx
                 check_due = self._next_poll_deadline(None)
                 tier1_due = datetime.now(UTC)
@@ -687,11 +764,31 @@ class _WatcherSession:
     def has_numeric_tier1_triggers(self) -> bool:
         return bool(self.price_triggers or self.order_fill_triggers or self.order_terminal_triggers)
 
-    def _record_feed_fire(self, ctx: WatcherTriggerContext) -> None:
-        if self.feed_fire_event.is_set():
-            return
-        self.feed_fire_ctx = ctx
-        self.feed_fire_event.set()
+    async def _commit_fire(self, *, label: str, reason: str, summary: str) -> bool:
+        """Wake on a loop's fire unless a stop or an earlier fire came first;
+        returns whether this fire's watcher row was written.
+
+        Another loop's earlier fire stands, as trigger_watcher only updates an
+        active row. A Tier-1 or judgment fire can still race this one: if this
+        write lands first, the dashboard's trigger reason names this fire while
+        the agent wakes on theirs.
+        """
+        if self.stop_requested.is_set() or self.fire_event.is_set():
+            return False
+        # Commit the DB row BEFORE setting the fire event. Otherwise the
+        # coordinator can return + run expire_session_watchers while our
+        # trigger_watcher is still in flight, racing on WHERE status='active'
+        # and leaving the row EXPIRED despite the agent waking on this fire.
+        await self.store.trigger_watcher(self.watcher_id, reason)
+        if not self.fire_event.is_set():
+            self.fire_ctx = WatcherTriggerContext(
+                watcher_label=label,
+                trigger_reason=reason,
+                market_summary=summary,
+                triggered_at=datetime.now(UTC),
+            )
+            self.fire_event.set()
+        return True
 
     async def setup_triggers(
         self,
@@ -1018,42 +1115,87 @@ class _WatcherSession:
                     else:
                         feed_log.info("feed_item_dropped_unchecked", candidate_id=candidate.id)
                     continue
-                if self.stop_requested.is_set():
-                    return
-
-                # Another feed task already fired; its row stands, as trigger_watcher
-                # only updates an active one. A Tier-1 or judgment fire can still race
-                # this one: if this write lands first, the dashboard's trigger reason
-                # names this item while the agent wakes on theirs.
-                if self.feed_fire_event.is_set():
-                    return
-
-                # Commit the DB row BEFORE setting the fire event. Otherwise the
-                # coordinator can return + run expire_session_watchers while our
-                # trigger_watcher is still in flight, racing on WHERE status='active'
-                # and leaving the row EXPIRED despite the agent waking on this fire.
-                await self.store.trigger_watcher(self.watcher_id, candidate.reason)
                 label = (trigger.relevance_query or candidate.reason)[:100]
-                self._record_feed_fire(
-                    WatcherTriggerContext(
-                        watcher_label=label,
-                        trigger_reason=candidate.reason,
-                        market_summary=candidate.summary,
-                        triggered_at=datetime.now(UTC),
-                    )
-                )
-                feed_log.info("feed_fire", candidate_id=candidate.id, reason=candidate.reason)
+                if await self._commit_fire(
+                    label=label, reason=candidate.reason, summary=candidate.summary
+                ):
+                    feed_log.info("feed_fire", candidate_id=candidate.id, reason=candidate.reason)
                 return
 
             await _wait_any_event(*wait_events, timeout=_NON_PRICE_TIER1_INTERVAL.total_seconds())
 
+    async def script_loop(self, *, first: bool) -> None:
+        """Run the watch script at once, then ``script_seconds`` after each run
+        ends, until a run asks for a wake, the window ends or a stop is
+        requested. Runs never overlap, and a failed run waits the same interval.
+        Cancelled by the coordinator when anything else ends the window, which
+        kills a run in flight and records it as cancelled. *first*: the first
+        run here is the sleep's first, not one resumed after a restart.
+        """
+        spec = self.config.spec
+        while not self.stop_requested.is_set() and _wall_remaining(self.wall_deadline) > 0:
+            try:
+                wake = await self._run_script(first=first)
+            except Exception:
+                # As the hook's: a spawn that raised is recorded on the run's row,
+                # and the next run retries on schedule.
+                self.log.warning("watch_script_failed_to_run", exc_info=True)
+                wake = None
+            first = False
+            if wake is not None:
+                reason, output = wake
+                if await self._commit_fire(label=spec.script[:100], reason=reason, summary=output):
+                    self.log.info("watch_script_fire", watcher_id=self.watcher_id, reason=reason)
+                return
+            next_run = datetime.now(UTC) + timedelta(seconds=spec.script_seconds)
+            while not self.stop_requested.is_set():
+                left = min(_wall_remaining(next_run), _wall_remaining(self.wall_deadline))
+                if left <= 0:
+                    break
+                await _wait_any_event(self.stop_requested, timeout=min(left, _WALL_CLOCK_POLL))
+
+    async def _run_script(self, *, first: bool) -> tuple[str, str] | None:
+        """One watch-script run, recorded as its own run under the sleeping
+        cycle; the wake it asks for, if any, as its reason and the run's output.
+        *first*: the sleep's first run."""
+        spec, run_id = self.config.spec, generate_id()
+        run = await run_workspace_script(
+            ensure_session_workspace(self.config.session_id),
+            # "./" keeps a name starting with "-" from reading as a python3 option.
+            f"./{spec.script}",
+            build_hook_context(
+                self.config.strategy,
+                session_id=self.config.session_id,
+                settings=self.settings,
+                run_id=run_id,
+                role=AgentRole.WATCH_SCRIPT,
+                tool_budget=ToolBudget(call_limit=WATCH_SCRIPT_CALL_LIMIT),
+            ),
+            run_cycle_id=self.config.cycle_id,
+            run_context_registry=self.run_context_registry,
+            mcp_http_url=self.mcp_http_url,
+            settings=self.settings,
+            store=self.store,
+            record=_watch_run_record,
+        )
+        if run.failed:
+            return None
+        self.script_output = _last_lines(run.stdout, _SCRIPT_LAST_OUTPUT_CHARS)
+        self.script_output_at = datetime.now(UTC)
+        if (wake := _wake_line(run)) is None:
+            return None
+        printed = "printed on its first run, as you fell asleep" if first else "printed"
+        failures = [ln for ln in run.stderr.splitlines() if ln.startswith(SCRIPT_FAILURE_PREFIX)]
+        output = "\n".join([truncate(run.stdout, _SCRIPT_WAKE_OUTPUT_CHARS), *failures])
+        return f"`{spec.script}` {printed}: {wake}", output
+
     async def build_summary(self) -> WatcherSleepSummary:
         """No-fire summary for the whole sleep window, alerting if no check completed.
 
-        Read from the stored checks of every watcher armed for this cycle's
-        sleep. A check that fired is left out: a fire ends the window, so one
-        stored here lost its wake to a restart before the next cycle began, and
-        the resumed watcher kept watching.
+        Read from the stored checks and watch-script runs of every watcher armed
+        for this cycle's sleep. A check that fired is left out: a fire ends the
+        window, so one stored here lost its wake to a restart before the next
+        cycle began, and the resumed watcher kept watching.
         """
         window = await self.store.get_watch_window(self.config.session_id, self.config.cycle_id)
         # Checks run under the sleeping cycle's id, so its audit holds their consults.
@@ -1090,6 +1232,8 @@ class _WatcherSession:
                 and call.run_id in completed_ids
                 and (consult := _advisor_consult(call)) is not None
             ],
+            prompt_watched=self.prompt_watched,
+            script=await self._script_summary(opened) if self.config.spec.script else None,
         )
         if summary.no_checks_completed:
             # The consecutive-failure alert needs three in a row; most blind watchers
@@ -1108,6 +1252,28 @@ class _WatcherSession:
                 strategy=self.config.run_context.strategy_name,
             )
         return summary
+
+    async def _script_summary(self, opened: datetime) -> WatchScriptSummary:
+        """The watch script's runs since *opened*, the window's first arming."""
+        name = self.config.spec.script
+        if (skip := _script_skip(name, self.settings)) is not None:
+            return WatchScriptSummary(name=name, skipped=skip)
+        runs = [
+            r
+            for r in await self.store.list_agent_runs_started(
+                AgentRole.WATCH_SCRIPT, opened, datetime.now(UTC)
+            )
+            if r["session_id"] == self.config.session_id and r["cycle_id"] == self.config.cycle_id
+        ]
+        failed = [r for r in runs if r["status"] == AgentRunStatus.FAILED]
+        return WatchScriptSummary(
+            name=name,
+            completed=sum(r["status"] == AgentRunStatus.COMPLETED for r in runs),
+            failed=len(failed),
+            last_error=failed[-1]["error"] if failed else None,
+            last_output=self.script_output,
+            last_output_at=self.script_output_at,
+        )
 
     async def _persist_check(
         self,
@@ -1183,6 +1349,9 @@ async def sleep_with_watcher(
     countdown. Only the countdown carries: the interval length is recomputed
     here, and feed cursors re-baseline at spawn (their history is process-local).
 
+    A spec naming a watch script runs it beside the other loops; with a blank
+    prompt it runs alone, with no optimizer pass and no judgment checks.
+
     Returns:
         WatcherTriggerContext — watcher triggered or manual wake requested
         WatcherSleepSummary — watcher window completed without a trigger
@@ -1204,7 +1373,15 @@ async def sleep_with_watcher(
     wall_start = datetime.now(UTC)
     wall_deadline = wall_start + timedelta(seconds=sleep_seconds)
 
-    plan, fast_path_failed, optimizer_run_id = await _plan_fast_path(watcher, services, log)
+    spec = watcher.spec
+    prompt_watched = bool(spec.prompt.strip()) or not spec.script
+    if prompt_watched:
+        plan, fast_path_failed, optimizer_run_id = await _plan_fast_path(watcher, services, log)
+    else:
+        plan, fast_path_failed, optimizer_run_id = OptimizedWatcher(), False, None
+    script_skip = _script_skip(spec.script, settings) if spec.script else None
+    # This cycle's sleep already armed a watcher: a restart cut it short.
+    sleep_resumed = bool(spec.script) and await store.get_cycle_watcher(cycle_id) is not None
     await store.expire_session_watchers(session_id)
     watcher_id = await store.create_watcher(
         session_id,
@@ -1227,6 +1404,18 @@ async def sleep_with_watcher(
         order_terminal_trigger_count=len(plan.order_terminal_triggers),
         feed_poll_trigger_count=len(plan.feed_poll_triggers),
         poll_anchor_age_seconds=anchor_age,
+        # Only a watch that names a script adds these, so other lines read as before.
+        **(
+            {
+                "script": spec.script,
+                "script_seconds": spec.script_seconds,
+                "prompt_watched": prompt_watched,
+                "script_skipped": script_skip,
+                "sleep_resumed": sleep_resumed,
+            }
+            if spec.script
+            else {}
+        ),
     )
 
     tier1_cm = tier_one_clients(settings, services.feed_streams)
@@ -1247,19 +1436,26 @@ async def sleep_with_watcher(
         last_summary=watcher.initial_summary,
         last_summary_timestamp=watcher.initial_summary_timestamp,
         fast_path_failed=fast_path_failed,
+        prompt_watched=prompt_watched,
     )
 
-    # Feed-poll triggers run as independent tasks so a slow advisor call on
-    # one feed doesn't block numeric checks or other feeds. First fire wins.
+    # Feed-poll triggers and the watch script run as independent tasks so a
+    # slow advisor call on one feed doesn't block numeric checks, other feeds
+    # or the script. First fire wins.
     feed_tasks: list[asyncio.Task[None]] = []
+    script_task: asyncio.Task[None] | None = None
     try:
         async with tier1_cm as t1_clients:
             try:
+                if spec.script and script_skip is None:
+                    script_task = asyncio.create_task(
+                        sess.script_loop(first=not sleep_resumed), name="watch_script"
+                    )
                 await sess.setup_triggers(t1_clients, plan, feed_tasks)
                 trigger = await sess.watch(t1_clients)
             finally:
                 # Before the clients close, so no feed task polls a closed one.
-                await cancel_and_gather(*feed_tasks)
+                await cancel_and_gather(*feed_tasks, script_task)
             if trigger is not None:
                 return trigger
     finally:
