@@ -445,7 +445,7 @@ async def test_a_run_past_its_call_limit_is_refused_over_mcp() -> None:
                 store,
                 cycle_id,
                 _spec(seconds=60),
-                30,
+                60,  # a run's own limit: 21 calls take over 30 s on a loaded machine
                 registry,
                 mcp_url=f"http://127.0.0.1:{port}/mcp",
             )
