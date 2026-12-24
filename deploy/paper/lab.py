@@ -76,7 +76,7 @@ print(json.dumps(found))
 # What an agent ran, not what it read: other people's code may well name a browser.
 COMMANDS = """SELECT r.session_id, e.timestamp, e.content FROM cycle_events e
     JOIN agent_runs r ON r.id = e.run_id JOIN sessions s ON s.id = r.session_id
-    WHERE s.strategy_name LIKE 'research-desk%' AND r.started_at >= ? AND e.timestamp > ?
+    WHERE s.strategy_name LIKE 'research-desk%' AND e.timestamp > ?
     AND e.event_type = 'tool_call' AND lower(e.tool_name) IN ('bash', 'write', 'edit')
     ORDER BY e.timestamp"""
 DISGUISE = re.compile(
@@ -185,12 +185,17 @@ def disguises() -> dict[str, dict]:
     The commands are read from Printer's record of each run. A session found here gets told
     once, and its new submissions wait until the operator deletes its entry in the file.
     """
-    path, now = DATA / "lab-disguises.json", datetime.now(UTC).isoformat()
-    known = json.loads(path.read_text()) if path.exists() else {"read_until": now, "held": {}}
-    [commands] = ask((COMMANDS, [shifted(known["read_until"][:10], -1), known["read_until"]]))
+    path, now = DATA / "lab-disguises.json", datetime.now(UTC)
+    fresh = {"since": now.isoformat(), "seen": [], "held": {}}
+    known = json.loads(path.read_text()) if path.exists() else fresh
+    # Three days again each time: a run's commands can be saved after a later run's.
+    [commands] = ask((COMMANDS, [max(known["since"], (now - timedelta(days=3)).isoformat())]))
     for session, at, command in commands:
-        known["read_until"] = max(known["read_until"], at)
-        if (found := DISGUISE.search(command)) and session not in known["held"]:
+        found, key = DISGUISE.search(command), f"{session} {at}"
+        if found and key not in known["seen"]:
+            known["seen"].append(key)
+            if session in known["held"]:
+                continue
             known["held"][session] = {"at": at, "text": found[0][:200]}
             tell(session, "Automatic check: one of your commands sent a browser's name or "
                  f"a contact address on the web ({found[0][:120]!r}). That is not allowed. "

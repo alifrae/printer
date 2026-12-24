@@ -23,9 +23,10 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from http.client import HTTPMessage
+from http.client import HTTPException, HTTPMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import IO
@@ -135,16 +136,21 @@ class Gateway:
         self._day, self._sent = "", 0
 
     def who(self) -> tuple[str, str]:
-        exists = self._contact_file.exists()
-        return contact(self._contact_file.read_text() if exists else "")
+        try:
+            return contact(self._contact_file.read_text())
+        except FileNotFoundError:
+            return contact("")
+        except PermissionError:
+            return "", "the contact file can't be read here; make it readable (chmod 644)"
 
     def status(self) -> dict[str, object]:
         why = self.who()[1]
         paused = self._until > time.time()
         if paused and not why:
             why = "the SEC refused; pausing until " + _utc(self._until)
+        today = self._sent if self._day == _utc(time.time())[:10] else 0
         return {
-            "ready": not why, "why": why, "requests_today": self._sent,
+            "ready": not why, "why": why, "requests_today": today,
             "cached_mb": self._held // 1_000_000,
         }  # fmt: skip
 
@@ -197,7 +203,7 @@ class Gateway:
                 if named is not None and named > 60:
                     raise self._stop(error.code, named) from error
                 wait = max(wait, named or 0)
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            except (OSError, HTTPException, EOFError, zlib.error) as error:
                 _log(path, type(error).__name__, 0)
             if attempt < TRIES:
                 time.sleep(wait)

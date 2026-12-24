@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from email.message import Message
+from http.client import IncompleteRead
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -177,6 +178,35 @@ def test_a_cut_off_answer_is_never_kept(
         made.get(FILING)
     assert made.status()["cached_mb"] == 0
     assert not list(made._cache.glob("*/*.gz"))
+
+
+@pytest.mark.parametrize("broken", [IncompleteRead(b"ha"), EOFError(), ConnectionResetError()])
+def test_a_broken_answer_is_tried_again(broken: Exception, gateway: Callable[..., Any]) -> None:
+    made = gateway(broken, _Reply(b"whole"))
+    assert gzip.decompress(made.get(FILING)[0]) == b"whole"
+
+
+def test_an_unreadable_contact_file_says_what_to_do(
+    gateway: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = gateway()
+
+    def denied(self: Path) -> str:
+        raise PermissionError
+
+    monkeypatch.setattr(Path, "read_text", denied)
+    assert "chmod 644" in made.status()["why"]
+
+
+def test_the_days_count_starts_again_at_midnight(
+    gateway: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = gateway(_Reply(b"x"))
+    made.get(FILING)
+    assert made.status()["requests_today"] == 1
+    tomorrow = sec.time.time() + 86_400
+    monkeypatch.setattr(sec.time, "time", lambda: tomorrow)
+    assert made.status()["requests_today"] == 0
 
 
 def test_requests_keep_their_distance(
