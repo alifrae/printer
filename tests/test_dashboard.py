@@ -6551,7 +6551,9 @@ class TestProviderLimitOnEverySurface:
         (line,) = cooling.needs_you
         assert re.fullmatch(rf"Claude account capped · {phrase} · next try in \d+s", line)
         assert cooling.summary == "Claude capped"
-        assert detail in cooling.ctl
+        # Rendered a moment apart, so the countdowns may differ by a second.
+        countdown = re.compile(r"\(in \d+s\)")
+        assert countdown.sub("", detail) in countdown.sub("", cooling.ctl)
 
         cred.cooldown_until = datetime.now(UTC) - timedelta(seconds=1)  # 60 s later
         lapsed = await account_surfaces(app, monkeypatch)
