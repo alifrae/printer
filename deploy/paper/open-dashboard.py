@@ -114,10 +114,12 @@ def open_dashboard(host: str, channel: str) -> None:
         raise RuntimeError("SSH did not return a valid session cookie.")
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(
-            headless=False, channel=None if channel == "chromium" else channel
+            headless=False,
+            channel=None if channel == "chromium" else channel,
+            args=["--start-maximized"],
         )
         try:
-            context = browser.new_context()
+            context = browser.new_context(no_viewport=True)
             context.add_cookies(
                 [
                     {
