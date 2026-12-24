@@ -48,8 +48,9 @@ strategy: |
   cheap reason it fails: published decay, a fund that already does it, costs.
 
   Your scripts call themselves research-client/1.0 on the web. Never pose as a browser or
-  invent a contact address. When a site refuses, leave it and find another source: SEC's
-  data.sec.gov answers that name, and your fetch tool opens single filings.
+  invent a contact address. When a site refuses, leave it and find another source. SEC's
+  data.sec.gov and efts.sec.gov answer that name; www.sec.gov, with the filings' full text,
+  refuses it and your fetch tool.
 
   When a reader's judgement is part of the idea, also test the simple rule that needs no
   judgement, so that it shows what the reading adds. Use an AI on old documents only to pull
