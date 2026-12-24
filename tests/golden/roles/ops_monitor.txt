@@ -61,7 +61,7 @@ Each cycle, Printer pushes a snapshot of relevant context into the agent's promp
 
 That snapshot is point-in-time; the agent's notes, running memory, and prior-cycle output round it out (see Agent Memory Layers above).
 
-For anything the agent needs to verify or expand on, it has tools: trading and order management, fresh market data and option chains, prediction-market orderbooks, web research (with a browser-rendered fallback for pages that need JavaScript or refuse a plain request), Reddit search, academic paper search, and fundamental data (earnings calendars, economic events, insider trades). The general split: push for orientation, pull for action.
+For anything the agent needs to verify or expand on, it has tools: trading and order management, fresh market data and option chains, prediction-market orderbooks, web research (with a browser render for pages that need JavaScript; a page that refuses Printer is left alone), Reddit search, academic paper search, and fundamental data (earnings calendars, economic events, insider trades). The general split: push for orientation, pull for action.
 
 ### Watchers (Early Wake)
 
