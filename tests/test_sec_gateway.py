@@ -126,6 +126,18 @@ def test_a_filing_is_fetched_once_and_a_listing_again_when_stale(
     assert len(made._open.requests) == 3
 
 
+def test_an_answer_that_came_gzipped_is_kept_as_it_came(gateway: Callable[..., Any]) -> None:
+    sent = gzip.compress(b"<p>filing</p>", 9, mtime=1)
+    made = gateway(_Reply(sent, Content_Encoding="gzip", Content_Length=str(len(sent))))
+    assert made.get(FILING)[0] == sent
+    assert made.get(FILING)[::2] == (sent, True)
+
+
+def test_a_broken_gzip_answer_is_asked_for_again(gateway: Callable[..., Any]) -> None:
+    broken = _Reply(gzip.compress(b"whole")[:-6], Content_Encoding="gzip")
+    assert gzip.decompress(gateway(broken, _Reply(b"whole")).get(FILING)[0]) == b"whole"
+
+
 @pytest.mark.parametrize("code", [403, 429])
 def test_a_refusal_stops_everything_and_outlives_a_restart(
     code: int, gateway: Callable[..., Any], tmp_path: Path

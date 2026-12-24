@@ -166,12 +166,12 @@ class Gateway:
                 return kept.read_bytes(), kind.read_text(), True
         except FileNotFoundError:
             pass
-        body, content_type = self._fetch(path)
-        packed = gzip.compress(body, 5)
+        packed, content_type = self._fetch(path)
         self._keep(kept, kind, packed, content_type)
         return packed, content_type, False
 
     def _fetch(self, path: str) -> tuple[bytes, str]:
+        """The gzipped body, as the SEC sent it when it came gzipped, and its type."""
         for attempt in range(1, TRIES + 1):
             agent = self._turn()
             headers = {"User-Agent": agent, "Accept-Encoding": "gzip"}
@@ -180,16 +180,18 @@ class Gateway:
             try:
                 with self._open(request, timeout=60) as reply:
                     body = reply.read(LARGEST + 1)
-                    size = reply.headers.get("Content-Length")
-                    if size and len(body) < min(int(size), LARGEST):
+                    named_size = reply.headers.get("Content-Length")
+                    if named_size and len(body) < min(int(named_size), LARGEST):
                         raise ConnectionError("cut off")
                     if reply.headers.get("Content-Encoding") == "gzip":
-                        body = gzip.decompress(body)
-                    if len(body) > LARGEST:
+                        packed, size = body, len(gzip.decompress(body))
+                    else:
+                        packed, size = gzip.compress(body, 5), len(body)
+                    if size > LARGEST:
                         raise RefusedError(502, "larger than 80 MB")
                     self._answered()
-                    _log(path, reply.status, len(body))
-                    return body, reply.headers.get("Content-Type", "application/octet-stream")
+                    _log(path, reply.status, size)
+                    return packed, reply.headers.get("Content-Type", "application/octet-stream")
             except urllib.error.HTTPError as error:
                 _log(path, error.code, 0)
                 named = wait_named(error.headers.get("Retry-After"), time.time())
