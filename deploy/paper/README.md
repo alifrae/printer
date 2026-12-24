@@ -12,7 +12,8 @@ Paper trading only, subscription sign-ins only, long only, at most EUR 2,000 (fi
   and `deploy/paper/deploy.sh <tag>`. An older tag rolls back.
 - **Test a commit:** push it, then start the Jenkins job `printer-ci` with its full id as
   `COMMIT_SHA`. It runs every check of `uv run s check` on this machine (`printer-ci.groovy` is
-  the job's definition). A test that runs out of time under load gets one more try.
+  the job's definition). Tests that failed run once more at the end, alone, because the
+  machine is shared and some tests hold a time limit.
 - **Operator commands:** `install -m 0755 deploy/paper/printerctl ~/.local/bin/`.
 
 ## Research

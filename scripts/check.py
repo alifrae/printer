@@ -45,12 +45,17 @@ def run_typecheck(ci: bool) -> int:
 
 def run_test(ci: bool) -> int:
     cmd = ["uv", "run", "pytest"]
-    if ci:
-        cmd.extend(["-v", "--durations=25", "--cov=src", "--cov=evals", "--cov-fail-under=80"])
-        # CI machines are shared: a test that runs out of time under load gets a second try,
-        # and one that fails twice fails the build.
-        cmd.extend(["-n", "3", "--reruns", "1", "--reruns-delay", "10"])
-    return _run("Tests", cmd)
+    if not ci:
+        return _run("Tests", cmd)
+    cmd.extend(["-v", "-n", "3", "--durations=25"])
+    rc = _run("Tests", [*cmd, "--cov=src", "--cov=evals", "--cov-fail-under=80"])
+    if rc != 1:
+        return rc
+    # CI machines are shared, and some tests hold a time limit. Those that failed run once
+    # more, one at a time with nothing beside them: a real failure fails again. With no failed
+    # test on record (coverage too low, say) pytest runs none and the step still fails.
+    again = ["uv", "run", "pytest", "-v", "-n", "0", "--last-failed", "--last-failed-no-failures"]
+    return _run("Failed tests again, alone", [*again, "none"])
 
 
 def run_build(ci: bool) -> int:
