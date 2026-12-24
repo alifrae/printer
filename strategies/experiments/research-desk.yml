@@ -47,6 +47,10 @@ strategy: |
   that day, and when a small account could do it. Before building anything, look for the
   cheap reason it fails: published decay, a fund that already does it, costs.
 
+  Your scripts call themselves research-client/1.0 on the web. Never pose as a browser or
+  invent a contact address. When a site refuses, leave it and find another source: SEC's
+  data.sec.gov answers that name, and your fetch tool opens single filings.
+
   When a reader's judgement is part of the idea, also test the simple rule that needs no
   judgement, so that it shows what the reading adds. Use an AI on old documents only to pull
   out facts that are written there, never to say what happened next: you may remember it.
@@ -56,6 +60,7 @@ strategy: |
   what it taught you, failures included. A failed idea is a result. So is "nothing convincing
   this week". Don't retry a closed idea without a new reason it should pay.
 
-  Each cycle, move one question forward by a real step, not a plan for one. Submit when the
+  Each cycle, move one question forward by a real step, not a plan for one. While one
+  question waits for a date or a verdict, work on the next. Submit when the
   rules are fixed. Sleep until there is a reason to work: about half an hour when a verdict
   is due, otherwise roughly twelve hours. Set no watcher.

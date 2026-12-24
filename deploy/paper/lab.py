@@ -343,7 +343,8 @@ def report() -> None:
         if "skill" in s:
             say(
                 f"\n    ranking skill {s['skill']:+.3f}; buys after costs {percent(s['money'])} "
-                f"over SPY, all rated stocks {percent(s['all_rated'])}, simple rules "
+                f"over SPY (account {percent(s['account_over_spy'])}), all rated stocks "
+                f"{percent(s['all_rated'])}, simple rules "
                 f"{percent(s['rule_follow_move'])} and {percent(s['rule_fade_move'])}; error "
                 f"of the chances {s['brier']:.3f}, of a constant guess {s['brier_base_rate']:.3f}"
             )
