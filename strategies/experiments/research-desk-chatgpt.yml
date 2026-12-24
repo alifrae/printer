@@ -1,6 +1,7 @@
-# research-desk on the ChatGPT plan sign-in, for a manual switch of provider.
+# A second, independent researcher on the ChatGPT plan, beside research-desk.
 name: research-desk-chatgpt
 extends: research-desk
+description: Second independent researcher on the ChatGPT plan, places no orders
 harness: custom_openai
 model: gpt-6.2-sol
 fallback: null

@@ -19,6 +19,20 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      # Quantlab's research code and lab data for the research agents, never its trial log or
+      # the 2020-2022 prices. Under /app, where agents may read.
+      - type: bind
+        source: ${QUANTLAB:-../../../quantlab}/research
+        target: /app/lab/research
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${QUANTLAB:-../../../quantlab}/data/lab
+        target: /app/lab/data
+        read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: ${PRINTER_ENV_FILE:-/var/lib/printer-paper-config/.env}
         target: /etc/printer/env

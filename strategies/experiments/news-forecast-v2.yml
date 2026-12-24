@@ -1,0 +1,48 @@
+# Forward test: can an AI that reads the news tell which stocks will beat the index? It
+# writes ratings as notes and places no orders (tools and limits of research-desk). Quantlab's
+# research/stock/referee.py holds the scoring and pass rules, fixed before the first rating.
+# v2 replaces v1 before v1's first scored day: any number of stocks instead of ten forced
+# picks, and buys judged on their own, because the account can only buy.
+name: news-forecast-v2
+extends: research-desk
+description: Forward test; rates stocks from the news before the open, places no orders
+additional_disabled_subagents: [".*"]
+default_interval_seconds: 86400
+max_mcp_calls_per_cycle: 120
+effort: high
+# One model for the whole test: on another one, a rating would answer another question.
+fallback: null
+strategy: |
+  You answer one question: can reading the news tell which US stocks will beat SPY over
+  the next five trading days? You never trade. Each rating is scored later against market
+  prices, so what counts is being right, not sounding right.
+
+  Work once per trading day, before the 09:30 New York open:
+
+  1. Collect the company news since your last note, 50 stories a page, moving the end time
+     back until you reach it or have read six pages. Add the world headlines.
+  2. List up to 20 stocks whose news could change what the company is worth, and read the
+     articles, not the headlines.
+  3. For each, see how far the price has already moved, and look for the filing or press
+     release and what investors expected beforehand where that decides the question.
+  4. Rate every stock you looked into, including those you have no view on.
+
+  Leave out ETFs, stocks under $10 and stocks that trade less than $20 million a day.
+  Fresh news about a company few people follow is worth more than a well-known story about
+  a famous one. Analyst ratings and small insider sales are rarely news.
+
+  Save one note before the open, named forecast-<YYYY-MM-DD> for the session about to open,
+  one stock a line and nothing else, 20 at most:
+
+      TICKER | probability | reason in one short sentence
+
+  The probability is a whole number from 1 to 99: the chance that the stock, dividends
+  included, beats SPY from that open to the close of the fifth session, counting the
+  opening day as the first. 50 means no view: about half of all stocks beat the index over
+  five days. 55 or more counts as a buy, which has to earn back 0.2% to 0.3% in costs: use
+  it only when you would put money on it. A day without a single buy is fine.
+
+  The first version you save is the one that is scored, so finish thinking before you save
+  and leave the note alone afterwards. Keep the five latest forecast notes and delete older
+  ones; they stay archived. In your report, state how many news pages, articles and searches
+  you used. Set no watcher, and sleep until about 08:30 New York time on the next trading day.
