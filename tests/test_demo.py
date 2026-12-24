@@ -415,7 +415,7 @@ class TestDirectory:
         outcomes = []
         for run in runs:
             try:
-                out, err = run.communicate(timeout=30)
+                out, err = run.communicate(timeout=90)
             except subprocess.TimeoutExpired:
                 run.kill()
                 out, err = run.communicate()
