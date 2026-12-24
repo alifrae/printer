@@ -7654,7 +7654,7 @@ class TestPortfolioRiskContext:
     async def test_total_exposure_spans_sessions_and_unfilled_orders(
         self, tracking_store: TrackingStore
     ) -> None:
-        portfolio = PortfolioRiskLimits(max_total_exposure=Decimal("4000"))
+        portfolio = PortfolioRiskLimits(max_total_exposure=Decimal("4010"))
         await tracking_store.create_session("other", "strat", "t", "t", MarketType.STOCKS)
         await seed_position(tracking_store, "other", "MSFT", "10", "100", "0")
         states = []
@@ -7666,9 +7666,9 @@ class TestPortfolioRiskContext:
         states[1].virtual_book = states[0].virtual_book
         _accept_unfilled(*states)
 
-        # $1000 held elsewhere plus sess-a's unfilled $1500 leave $1500 of room.
+        # $1000 held elsewhere plus sess-a's unfilled $1505 (at the ask) leave $1505 of room.
         await place_stock_order(symbol="AAPL", qty=10.0, side="buy", ctx=make_ctx(states[0]))
-        with pytest.raises(ToolError, match=r"\$2500\.00 is held or on order"):
+        with pytest.raises(ToolError, match=r"\$2505\.00 is held or on order"):
             await place_stock_order(symbol="AAPL", qty=11.0, side="buy", ctx=make_ctx(states[1]))
         states[1].broker.submit_order.assert_not_called()
         await place_stock_order(symbol="AAPL", qty=10.0, side="buy", ctx=make_ctx(states[1]))
