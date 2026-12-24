@@ -106,6 +106,29 @@ for adjustment in ("raw", "all"):
                 break
 """
 
+# The last price traded on any exchange in each span. Printer's own snapshot of the index can
+# be a stray quote after the close.
+TRADED = """
+import json, sys, urllib.parse, urllib.request
+from dotenv import dotenv_values
+env = dotenv_values("/etc/printer/env")
+headers = {
+    "APCA-API-KEY-ID": env["ALPACA_API_KEY"],
+    "APCA-API-SECRET-KEY": env["ALPACA_SECRET_KEY"],
+}
+symbol, spans = json.load(sys.stdin)
+prices = []
+for bar, start, end in spans:
+    query = {"symbols": symbol, "timeframe": bar, "start": start, "end": end, "feed": "sip",
+             "adjustment": "all", "sort": "desc", "limit": 1}
+    url = "https://data.alpaca.markets/v2/stocks/bars?" + urllib.parse.urlencode(query)
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=60) as response:
+        bars = json.load(response)["bars"].get(symbol)
+    prices.append(bars[0]["c"] if bars else None)
+print(json.dumps(prices))
+"""
+
 
 def inside(user: str, code: str, given: object = None, *args: str) -> str:
     """The output of `code` run by the container's Python, with `given` as JSON on stdin."""
@@ -190,8 +213,8 @@ def take() -> dict[str, dict]:
                 tell(session, f"{name}: forward test registered. Notes named {name}-<YYYY-MM-DD> "
                      f"count from {tomorrow}, held {authors[name]['hold']} sessions.")  # fmt: skip
             continue
-        if "signals.csv" not in files:
-            continue  # still being written
+        if set(files) != {"plan.json", "signals.csv"}:
+            continue  # still being written: the plan comes last
         target.mkdir(parents=True, exist_ok=True)
         for file, body in files.items():
             (target / file).write_bytes(base64.b64decode(body))
@@ -269,6 +292,19 @@ def standing(name: str, test: dict) -> dict:
     return referee.forward(rows, counts, test["hold"], len(forward_tests()))
 
 
+def index_return(symbol: str, since: str, until: str) -> float | None:
+    """The index's gain between two moments, dividends included."""
+    # The free data plan refuses the last 15 minutes.
+    newest = datetime.now(UTC) - timedelta(minutes=16)
+    # A day's bar ends at the regular close, where the portfolio is valued overnight too.
+    spans = []
+    for bar, moment in (("1Min", since), ("1Day", until)):
+        end = min(datetime.fromisoformat(moment), newest)
+        spans.append((bar, (end - timedelta(days=7)).isoformat(), end.isoformat()))
+    first, last = json.loads(inside("root", TRADED, [symbol, spans]))
+    return last / first - 1 if first and last else None
+
+
 def shifted(day: str, by: int) -> str:
     return str((datetime.fromisoformat(day) + timedelta(days=by)).date())
 
@@ -322,9 +358,10 @@ def report() -> None:
         # Only since the current index was chosen: an earlier one's prices don't compare.
         same = [b for b in own if b[5] and b[4] == own[-1][4]]
         if same:
+            index = index_return(same[0][4], same[0][2], same[-1][2])
             line += (
                 f"; since {berlin(same[0][2])} {now / float(same[0][3]) - 1:+.2%} against "
-                f"{same[0][4]} {float(same[-1][5]) / float(same[0][5]) - 1:+.2%}"
+                f"{same[0][4]} {percent(index)}"
             )
         say(line + "\n")
 
