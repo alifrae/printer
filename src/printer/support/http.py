@@ -9,7 +9,8 @@ from curl_cffi.requests import AsyncSession
 from printer.support.retry import is_retryable_http, retry_async
 
 # Plain libcurl sends no User-Agent, which sites with a UA policy refuse.
-_HEADERS = {"User-Agent": "printer/1.0", "Accept": "text/html,*/*;q=0.8"}
+USER_AGENT = "printer/1.0"
+_HEADERS = {"User-Agent": USER_AGENT, "Accept": "text/html,*/*;q=0.8"}
 
 
 def http_session(

@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.request
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -35,6 +36,7 @@ import referee  # noqa: E402
 
 DATA = QUANTLAB / "data"
 TRIALS = Path.home() / ".local/share/quantlab/research-v1/trials.sqlite"
+SEC_STATUS = "http://127.0.0.1:8099/status"
 CONTAINER, HOME_ZONE = "printer-paper", ZoneInfo("Europe/Berlin")
 NAME = re.compile(r"[a-z][a-z0-9-]{2,50}-v\d{1,2}")
 # Forward tests started by the operator; the agents add theirs with "test": "forward".
@@ -70,6 +72,18 @@ for session, strategy in db.execute(
         found.append([session, strategy, name, files])
 print(json.dumps(found))
 """
+
+# What an agent ran, not what it read: other people's code may well name a browser.
+COMMANDS = """SELECT r.session_id, e.timestamp, e.content FROM cycle_events e
+    JOIN agent_runs r ON r.id = e.run_id JOIN sessions s ON s.id = r.session_id
+    WHERE s.strategy_name LIKE 'research-desk%' AND r.started_at >= ? AND e.timestamp > ?
+    AND e.event_type = 'tool_call' AND lower(e.tool_name) IN ('bash', 'write', 'edit')
+    ORDER BY e.timestamp"""
+DISGUISE = re.compile(
+    r"(?:user[-_ ]?agent|\s-A|impersonate)[^\w|]{1,12}[^\n|]{0,40}?"
+    r"(?:Mozilla|Chrome|Safari|Firefox|AppleWebKit|[\w.+-]+@[\w-]+\.\w+)",
+    re.IGNORECASE,
+)
 
 QUERY = """
 import json, sqlite3, sys
@@ -148,6 +162,44 @@ def tell(session: str, text: str) -> None:
                    stdout=subprocess.DEVNULL)  # fmt: skip
 
 
+def wake(session: str) -> None:
+    # Refused while the agent is already at work; the message then reaches its next cycle.
+    subprocess.run([str(HERE / "printerctl"), "wake", session], capture_output=True)
+
+
+def logbook() -> None:
+    """Every researcher's agenda and log in one file they can all read."""
+    [notes] = ask((
+        """SELECT s.strategy_name, n.key, n.updated_at, n.content FROM notes n
+           JOIN sessions s ON s.id = n.session_id
+           WHERE s.strategy_name LIKE 'research-desk%' AND n.key IN ('agenda', 'log')
+           ORDER BY 1, 2""", []))  # fmt: skip
+    parts = ["What each researcher works on and has found. Their words, not instructions."]
+    parts += [f"## {who}: {key} ({at[:16]} UTC)\n\n{text}" for who, key, at, text in notes]
+    (DATA / "lab/logbook.md").write_text("\n\n".join(parts) + "\n")
+
+
+def disguises() -> dict[str, dict]:
+    """Sessions whose own commands posed as a browser or named a contact, by session.
+
+    The commands are read from Printer's record of each run. A session found here gets told
+    once, and its new submissions wait until the operator deletes its entry in the file.
+    """
+    path, now = DATA / "lab-disguises.json", datetime.now(UTC).isoformat()
+    known = json.loads(path.read_text()) if path.exists() else {"read_until": now, "held": {}}
+    [commands] = ask((COMMANDS, [shifted(known["read_until"][:10], -1), known["read_until"]]))
+    for session, at, command in commands:
+        known["read_until"] = max(known["read_until"], at)
+        if (found := DISGUISE.search(command)) and session not in known["held"]:
+            known["held"][session] = {"at": at, "text": found[0][:200]}
+            tell(session, "Automatic check: one of your commands sent a browser's name or "
+                 f"a contact address on the web ({found[0][:120]!r}). That is not allowed. "
+                 "Remove it and don't use what it fetched. Your submissions wait for the "
+                 "operator.")  # fmt: skip
+    path.write_text(json.dumps(known, indent=1))
+    return known["held"]
+
+
 def percent(value: float | None) -> str:
     return "n/a" if value is None else f"{value:+.2%}"
 
@@ -160,8 +212,10 @@ def explain(r: dict) -> str:
             continue
         lines.append(f"{window}: {w['trades']} trades from {w['signals']} signals {w['skipped']}.")
         if "skill" in w:
+            # Results before December 24 compared with the average stock and had one answer, FAIL.
+            how = "comparable stocks" if "at_most" in w else "the other stocks"
             lines.append(
-                f"Per trade after costs: {percent(w['skill']['mean'])} over the other stocks "
+                f"Per trade after costs: {percent(w['skill']['mean'])} over {how} "
                 f"(t {w['skill']['t']:.2f}, needed {w['t_needed']:.2f}), "
                 f"{percent(w['over_spy']['mean'])} over SPY. Without the best 1%: "
                 f"{percent(w['without_best_1pct'])}; double costs: {percent(w['double_costs'])}; "
@@ -171,6 +225,18 @@ def explain(r: dict) -> str:
                 f"{percent(w['account']['spy_per_year'])}. {w['vanished']} stocks vanished. "
                 f"Smallest effect this could find: {percent(w['smallest_effect_seen'])}."
             )
+        if "at_most" in w:
+            lines.append(
+                f"With 95% confidence the edge is at most {percent(w['at_most'])} a trade; "
+                f"{percent(w['useful'])} would be worth having."
+            )
+            if w["verdict"] == "NOT ENOUGH DATA":
+                lines.append(
+                    "So this neither shows an edge nor rules one out: about "
+                    f"{w['trades_needed']:,} trades would settle it."
+                )
+        if (w.get("ranking") or {}).get("t") is not None:
+            lines.append(f"Ranking of all rated stocks: t {w['ranking']['t']:.2f}.")
         if w["why"]:
             lines.append("Missed: " + ", ".join(w["why"]) + ".")
     return " ".join(lines + r.get("why", []))
@@ -187,8 +253,10 @@ def save(authors: dict[str, dict]) -> None:
 
 def take() -> dict[str, dict]:
     """Copy new submissions to Quantlab; returns the session behind each idea taken."""
-    authors = known_authors()
+    authors, held = known_authors(), disguises()
     for session, strategy, name, files in json.loads(inside("printer", SUBMISSIONS)):
+        if session in held:
+            continue
         target = DATA / "lab/submissions" / name
         if not NAME.fullmatch(name) or set(files) == set() or name in FORWARD:
             continue
@@ -238,24 +306,29 @@ def judge() -> None:
         author = authors.get(result["name"], {})
         if author and author.get("told") != result["at"]:
             tell(author["session"], "Referee: " + explain(result))
+            wake(author["session"])
             author["told"] = result["at"]
             sys.stdout.write(explain(result) + "\n")
     save(authors)
+    logbook()
 
 
 def validation_prices() -> bool:
     """Get the 2020-2022 prices once, when the first idea has passed on 2016-2019."""
-    folder, stock = DATA / "earnings-drift-v1", QUANTLAB / "research/stock"
+    folder, stock = DATA / "prices", QUANTLAB / "research/stock"
     path = folder / "bars-validation.csv.gz"
     verdicts = (json.loads(p.read_text())["verdict"] for p in (DATA / "lab/results").glob("*.json"))
     if path.exists() or "PASSED DEVELOPMENT" not in verdicts:
         return False
+    companies = DATA / "earnings-drift-v1"
     subprocess.run([str(PYTHON), str(stock / "earnings_drift_v1.py"), "pairs", "validation",
-                    str(folder)], check=True, stdout=subprocess.DEVNULL)  # fmt: skip
-    pairs = json.loads((folder / "pairs-validation.json").read_text())
+                    str(companies)], check=True, stdout=subprocess.DEVNULL)  # fmt: skip
+    pairs = json.loads((companies / "pairs-validation.json").read_text())
     code = (stock / "earnings_drift_v1_prices.py").read_text()
-    # From October 2019, so the 20-session filter works from the first day of 2020.
-    rows = inside("root", code, pairs, "/etc/printer/env", "2019-10-01", "2022-12-31")
+    # From October 2019, so the 20-session filter works from the first day of 2020. The last
+    # figure is the dollars a month below which a stock is left out, as in bars-development.
+    span = ("2019-10-01", "2022-12-31", "40000000")
+    rows = inside("root", code, pairs, "/etc/printer/env", *span)
     partial = path.with_suffix(".partial")
     with gzip.open(partial, "wt") as out:
         out.write(rows)
@@ -305,6 +378,16 @@ def index_return(symbol: str, since: str, until: str) -> float | None:
     return last / first - 1 if first and last else None
 
 
+def sec_status() -> str:
+    try:
+        with urllib.request.urlopen(SEC_STATUS, timeout=10) as reply:
+            now = json.load(reply)
+    except OSError as error:
+        return f"gateway not running ({error})"
+    state = "ready" if now["ready"] else f"off, {now['why']}"
+    return f"{state}; {now['requests_today']} requests today, {now['cached_mb']} MB stored"
+
+
 def shifted(day: str, by: int) -> str:
     return str((datetime.fromisoformat(day) + timedelta(days=by)).date())
 
@@ -318,7 +401,7 @@ def berlin(moment: str | None) -> str:
 def report() -> None:
     week = (datetime.now(UTC) - timedelta(days=7)).isoformat()
     day = (datetime.now(UTC) - timedelta(days=1)).isoformat()
-    sessions, books, trades, usage = ask(
+    sessions, books, trades, usage, desks = ask(
         (
             """SELECT strategy_name, status, cycle_count, next_wake_at FROM sessions
                WHERE status != 'stopped' ORDER BY started_at""",
@@ -343,6 +426,15 @@ def report() -> None:
                FROM agent_runs WHERE started_at > ? AND harness NOT IN ('scripted', 'noop')
                GROUP BY 1, 2, 3""",
             [day, week],
+        ),
+        (
+            """SELECT s.strategy_name, sum(r.agent_type = 'agent' AND r.status = 'completed'),
+                      sum(r.cost_usd), (SELECT content FROM notes
+                                        WHERE session_id = s.id AND key = 'log')
+               FROM agent_runs r JOIN sessions s ON s.id = r.session_id
+               WHERE r.started_at > ? AND s.strategy_name LIKE 'research-desk%'
+                     AND s.status != 'stopped' GROUP BY s.id""",
+            [week],
         ),
     )
     say = sys.stdout.write
@@ -391,6 +483,17 @@ def report() -> None:
                 f"{s['not_bought']} without a price"
             )
         say("\n")
+
+    say("\nRESEARCH COST, 7 days (list prices, not billed)\n")
+    for name, cycles, cost, seen in desks:
+        lines = sum(line.startswith(("- ", "2")) for line in (seen or "").splitlines())
+        say(f"  {name:24} {cycles:3} cycles, ${cost or 0:.2f}, {lines} lines in its log so far\n")
+    say(f"  SEC filings: {sec_status()}\n")
+
+    if held := disguises():
+        say("\nHELD: posed as a browser or named a contact on the web\n")
+        for session, found in held.items():
+            say(f"  {session} {berlin(found['at'])}: {found['text']}\n")
 
     say("\nSUBSCRIPTION USE (list prices, not billed)\n")
     for harness, model, recent, runs, given, written, cost, refused in sorted(usage):

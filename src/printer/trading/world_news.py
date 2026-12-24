@@ -21,6 +21,7 @@ import structlog
 from pydantic import BaseModel, ConfigDict
 
 from printer.support.cache import TtlCache
+from printer.support.http import USER_AGENT
 from printer.support.retry import AsyncHttpClient
 from printer.support.utils import error_text
 
@@ -30,7 +31,6 @@ _FEEDS: tuple[str, ...] = (
     "https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=en-US&gl=US&ceid=US:en",
     "https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-US&gl=US&ceid=US:en",
 )
-_USER_AGENT = "Mozilla/5.0 (printer-trading)"
 _CACHE_TTL_SECONDS = 10 * 60
 _FETCH_TIMEOUT_SECONDS = 15.0
 _MAX_HEADLINES = 10
@@ -56,7 +56,7 @@ class _RssClient(AsyncHttpClient):
     def __init__(self) -> None:
         self._http = httpx.AsyncClient(
             timeout=_HTTPX_TIMEOUT,
-            headers={"User-Agent": _USER_AGENT},
+            headers={"User-Agent": USER_AGENT},
             follow_redirects=True,
         )
 

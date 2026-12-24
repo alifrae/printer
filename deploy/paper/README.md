@@ -10,18 +10,37 @@ Paper trading only, subscription sign-ins only, long only, at most EUR 2,000 (fi
 - **New code:** test it, then
   `git archive <sha> | docker build --build-arg BUILD_SHA=<sha> -t printer-paper:<tag> -`
   and `deploy/paper/deploy.sh <tag>`. An older tag rolls back.
+- **Test a commit:** push it, then start the Jenkins job `printer-ci` with its full id as
+  `COMMIT_SHA`. It runs every check of `uv run s check` on this machine (`printer-ci.groovy` is
+  the job's definition). A test that runs out of time under load gets one more try.
 - **Operator commands:** `install -m 0755 deploy/paper/printerctl ~/.local/bin/`.
 
 ## Research
 
 `research-desk` (Claude) and `research-desk-chatgpt` (ChatGPT plan) look for ideas on their
-own, about twice a day, with a shell, the web and Quantlab's data. They can't trade, and they
+own, about once a day and whenever a verdict arrives, with a shell, the web and Quantlab's data. They can't trade, and they
 can't judge themselves. `lab.py judge`, run by cron every 15 minutes on the host, takes what
 they submit to Quantlab's referee, logs the verdict and sends it back. Its rules are in
 Quantlab: `research/stock/LAB.md` for the authors, `referee.py` for costs and pass marks.
 
 `news-forecast-v2` rates stocks from the news each trading day and can't trade. It is scored
 from the 2026-12-28 session, at 60 and at 130 forecast days only.
+
+**SEC filings.** `sec-gateway` is the only way from here to the SEC, for the agents and for
+Quantlab's scripts (`research/stock/sec.py`). It sends your contact, keeps to four requests a
+second for everybody together, stores each filing, and stops by itself when the SEC refuses.
+Without a contact it sends nothing. Set it with one line, a name and an address you read:
+
+    echo "Name name@domain" > /var/lib/printer-paper-config/sec/contact
+
+It works from the next request on. `printerlab` shows whether it is ready.
+
+**What is enforced, and what is only asked.** Enforced: no order tools, no direct connection to
+the SEC, one honest name for Printer's own fetching with no second try in a browser after a
+refusal, the referee and the prices from 2020 on out of reach. Found within 15 minutes: a
+command that poses as a browser or names a contact address; that researcher's submissions wait
+until you delete its entry in Quantlab's `data/lab-disguises.json`. Only asked: not to fetch the
+held-back 2018 to 2022 prices elsewhere.
 
 How an idea gets to paper trading:
 

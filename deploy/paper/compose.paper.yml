@@ -45,6 +45,16 @@ services:
         read_only: true
         bind:
           create_host_path: false
+    # The SEC is reached through sec-gateway only, under the operator's contact.
+    extra_hosts:
+      - "sec.gov=127.0.0.1"
+      - "www.sec.gov=127.0.0.1"
+      - "data.sec.gov=127.0.0.1"
+      - "efts.sec.gov=127.0.0.1"
+      - "sec.gov=::1"
+      - "www.sec.gov=::1"
+      - "data.sec.gov=::1"
+      - "efts.sec.gov=::1"
     environment:
       PYTHON_CPU_COUNT: "2"
       # EUR 2,000 at the fixed rate 1 EUR = 1.0707 USD, across every session.
@@ -62,3 +72,50 @@ services:
         reservations:
           cpus: "0.5"
           memory: 1G
+
+  sec-gateway:
+    image: printer-paper:${PRINTER_TAG:?set PRINTER_TAG to the image tag to run}
+    pull_policy: never
+    container_name: printer-paper-sec
+    restart: unless-stopped
+    user: printer
+    entrypoint: ["/app/.venv/bin/python", "-I", "/etc/sec-gateway.py"]
+    command: []
+    healthcheck:
+      disable: true
+    ports:
+      - "127.0.0.1:${SEC_PORT:-8099}:8080"
+    volumes:
+      # Mounted where the image has a folder of the printer user's, so it can write there.
+      - sec-cache:/home/printer/.printer
+      - type: bind
+        source: ./sec_gateway.py
+        target: /etc/sec-gateway.py
+        read_only: true
+        bind:
+          create_host_path: false
+      # Holds `contact`: one line, a name and an email address.
+      - type: bind
+        source: ${SEC_CONTACT_DIR:-/var/lib/printer-paper-config/sec}
+        target: /etc/sec
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      CACHE: /home/printer/.printer/sec
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+volumes:
+  sec-cache:

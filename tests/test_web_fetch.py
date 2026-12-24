@@ -51,7 +51,6 @@ from printer.mcp.tools.research.web_fetch import (
     WebFetchClient,
     WebpageContent,
     _coerce_probe_answer,
-    _Fetch403Error,
     _FetchBlockedError,
     _format_fetch_error,
     _get_web_fetch,
@@ -1638,7 +1637,6 @@ class TestWebFetchClient:
         with pytest.raises(_FetchBlockedError) as exc:
             await client.fetch("https://example.com")
 
-        assert not isinstance(exc.value, _Fetch403Error)  # must not reach Playwright
         assert exc.value.status == 429
         assert "rate limit" not in str(exc.value).lower()
         assert mock_http.get.await_count == 1
@@ -1804,18 +1802,16 @@ class TestWebFetchClient:
         ):
             await WebFetchClient._mapped_get(get(), url="http://x.test/")
 
-    async def test_fetch_403_raises_fetch403_for_playwright_fallback(self) -> None:
-        """403 must raise _Fetch403Error specifically so the tool-level
-        playwright fallback can catch it: some pages that answer 403 need a browser
-        to render."""
+    async def test_a_403_is_a_refusal(self) -> None:
         body_text = "Just a moment... cloudflare challenge"
         response = MagicMock(status_code=403, text=body_text)
         mock_http = AsyncMock(spec=AsyncSession)
         mock_http.get = AsyncMock(side_effect=ce.HTTPError("forbidden", response=response))
 
         client = _client(http=mock_http)
-        with pytest.raises(_Fetch403Error, match=r"HTTP 403"):
+        with pytest.raises(_FetchBlockedError, match=r"HTTP 403") as raised:
             await client.fetch("https://example.com")
+        assert raised.value.status == 403
 
     async def test_fetch_timeout_not_retried(self) -> None:
         """Timeouts fail immediately without retrying."""
@@ -1911,7 +1907,6 @@ class TestWebFetchClient:
         assert exc.value.media_type == "image/jpeg"
 
     async def test_a_refused_page_raises_its_403(self) -> None:
-        """The 403 surfaces; the browser render is tried upstream."""
         mock_http = AsyncMock(spec=AsyncSession)
         mock_http.get = AsyncMock(
             side_effect=ce.HTTPError(
@@ -1920,7 +1915,7 @@ class TestWebFetchClient:
             )
         )
         client = _client(http=mock_http)
-        with pytest.raises(_Fetch403Error):
+        with pytest.raises(_FetchBlockedError):
             await client.fetch("https://blocked.example.com")
         assert mock_http.get.await_count == 1
 
@@ -1957,7 +1952,7 @@ class TestWebFetchClient:
             )
         )
         client = _client(http=mock_http)
-        with pytest.raises(_Fetch403Error) as exc:
+        with pytest.raises(_FetchBlockedError) as exc:
             await client.fetch("https://blocked.example.com")
         message = str(exc.value)
         assert '<blocked_response url="https://blocked.example.com" status="403">' in message
@@ -1976,7 +1971,7 @@ class TestWebFetchClient:
             )
         )
         client = _client(http=mock_http)
-        with pytest.raises(_Fetch403Error) as exc:
+        with pytest.raises(_FetchBlockedError) as exc:
             await client.fetch("https://short.link/x")
         assert (
             '<blocked_response url="https://short.link/x" '
@@ -2455,7 +2450,7 @@ class TestUrlFailureBudget:
         """The blocked error stays a ToolError, so a challenge-429 still counts —
         without that, a permanently-blocked URL is retryable without bound."""
         run_ctx, mock_client, ctx = _wired()
-        mock_client.fetch.side_effect = _FetchBlockedError("blocked")
+        mock_client.fetch.side_effect = _FetchBlockedError("blocked", status=403)
 
         with _cache_env(run_ctx, mock_client):
             for _ in range(3):
@@ -2464,18 +2459,6 @@ class TestUrlFailureBudget:
             assert run_ctx.url_failures["https://blocked.example/x"] == 3
             with pytest.raises(ToolError, match="already failed 3 times"):
                 await fetch_webpage("https://blocked.example/x", ctx)
-
-    async def test_a_render_the_reader_never_got_to_does_not_count(self) -> None:
-        run_ctx, mock_client, ctx = _wired()
-        mock_client.fetch.side_effect = _Fetch403Error("Failed to fetch webpage: HTTP 403")
-        mock_client.markdown.side_effect = NotReadError("The reader was busy")
-        mock_pw = AsyncMock(spec=PlaywrightFetchClient)
-        mock_pw.fetch = AsyncMock(return_value=("<p>Rendered.</p>", "https://busy.example/x"))
-
-        with _cache_env(run_ctx, mock_client, mock_pw), pytest.raises(NotReadError):
-            await fetch_webpage("https://busy.example/x", ctx)
-
-        assert run_ctx.url_failures == {}
 
     async def test_a_page_the_reader_never_got_to_does_not_count(self) -> None:
         run_ctx, mock_client, ctx = _wired()
@@ -2708,115 +2691,24 @@ class TestFetchWebpage:
         assert attrs["chars"] == str(len(content))
         assert "[TRUNCATED" in _webpage_body(result)
 
-    async def test_403_triggers_playwright_fallback(self) -> None:
-        """On 403 with playwright available, retries via browser and returns content."""
+    @pytest.mark.parametrize("status", [403, 429])
+    async def test_a_refused_page_is_not_tried_in_a_browser(self, status: int) -> None:
         mock_client = AsyncMock(spec=WebFetchClient)
-        mock_client.markdown = AsyncMock(side_effect=_read_whole_page)
-        mock_client.fetch = AsyncMock(
-            side_effect=_Fetch403Error("Failed to fetch webpage: HTTP 403 (Forbidden)")
-        )
-        mock_pw = AsyncMock(spec=PlaywrightFetchClient)
-        mock_pw.fetch = AsyncMock(
-            return_value=("<html><body><p>Browser content</p></body></html>", "https://blocked.com")
-        )
-
-        ctx = MagicMock()
-        ctx.lifespan_context.web_fetch = mock_client
-        ctx.lifespan_context.playwright_fetch = mock_pw
-
-        with (
-            patch(
-                "printer.mcp.tools.research.web_fetch._get_web_fetch",
-                return_value=mock_client,
-            ),
-            patch(
-                "printer.mcp.tools.research.web_fetch._get_playwright_fetch",
-                return_value=mock_pw,
-            ),
-        ):
-            result = await fetch_webpage("https://blocked.com", ctx)
-
-        assert "Browser content" in _webpage_body(result)
-        mock_pw.fetch.assert_awaited_once_with("https://blocked.com")
-
-    async def test_challenge_429_does_not_trigger_playwright(self) -> None:
-        """A 429 isn't a rendering problem, so the browser isn't tried.
-
-        The exclusion is structural — ``_FetchBlockedError`` is not a
-        ``_Fetch403Error``, so the browser branch cannot catch it.
-        """
-        mock_client = AsyncMock(spec=WebFetchClient)
-        mock_client.markdown = AsyncMock(side_effect=_read_whole_page)
-        mock_client.fetch = AsyncMock(side_effect=_FetchBlockedError("blocked on this attempt"))
+        mock_client.fetch = AsyncMock(side_effect=_FetchBlockedError("refused", status=status))
         mock_pw = AsyncMock(spec=PlaywrightFetchClient)
 
-        ctx = MagicMock()
-        ctx.lifespan_context.web_fetch = mock_client
-        ctx.lifespan_context.playwright_fetch = mock_pw
-
         with (
+            patch("printer.mcp.tools.research.web_fetch._get_web_fetch", return_value=mock_client),
             patch(
-                "printer.mcp.tools.research.web_fetch._get_web_fetch",
-                return_value=mock_client,
+                "printer.mcp.tools.research.web_fetch._get_playwright_fetch", return_value=mock_pw
             ),
-            patch(
-                "printer.mcp.tools.research.web_fetch._get_playwright_fetch",
-                return_value=mock_pw,
-            ),
-            pytest.raises(ToolError),
+            pytest.raises(_FetchBlockedError),
         ):
-            await fetch_webpage("https://blocked.com", ctx)
+            await fetch_webpage("https://blocked.com", MagicMock())
 
         mock_pw.fetch.assert_not_awaited()
 
-    async def test_403_playwright_unavailable_reraises(self) -> None:
-        """On 403 with no playwright, re-raises original ToolError."""
-        mock_client = AsyncMock(spec=WebFetchClient)
-        mock_client.markdown = AsyncMock(side_effect=_read_whole_page)
-        mock_client.fetch = AsyncMock(
-            side_effect=_Fetch403Error("Failed to fetch webpage: HTTP 403 (Forbidden)")
-        )
-        ctx = MagicMock()
-
-        with (
-            patch(
-                "printer.mcp.tools.research.web_fetch._get_web_fetch",
-                return_value=mock_client,
-            ),
-            patch(
-                "printer.mcp.tools.research.web_fetch._get_playwright_fetch",
-                return_value=None,
-            ),
-            pytest.raises(ToolError, match="403"),
-        ):
-            await fetch_webpage("https://blocked.com", ctx)
-
-    async def test_403_playwright_fails_reraises_original(self) -> None:
-        """On 403 when playwright also fails, re-raises original 403 error."""
-        original_error = _Fetch403Error("Failed to fetch webpage: HTTP 403 (Forbidden)")
-        mock_client = AsyncMock(spec=WebFetchClient)
-        mock_client.markdown = AsyncMock(side_effect=_read_whole_page)
-        mock_client.fetch = AsyncMock(side_effect=original_error)
-        mock_pw = AsyncMock(spec=PlaywrightFetchClient)
-        mock_pw.fetch = AsyncMock(side_effect=RuntimeError("Browser crashed"))
-
-        ctx = MagicMock()
-
-        with (
-            patch(
-                "printer.mcp.tools.research.web_fetch._get_web_fetch",
-                return_value=mock_client,
-            ),
-            patch(
-                "printer.mcp.tools.research.web_fetch._get_playwright_fetch",
-                return_value=mock_pw,
-            ),
-            pytest.raises(ToolError, match="403"),
-        ):
-            await fetch_webpage("https://blocked.com", ctx)
-
-    async def test_non_403_error_not_retried(self) -> None:
-        """Non-403 errors do not trigger playwright fallback."""
+    async def test_an_error_page_is_not_tried_in_a_browser(self) -> None:
         mock_client = AsyncMock(spec=WebFetchClient)
         mock_client.markdown = AsyncMock(side_effect=_read_whole_page)
         mock_client.fetch = AsyncMock(
@@ -2841,25 +2733,26 @@ class TestFetchWebpage:
 
         mock_pw.fetch.assert_not_awaited()
 
-    async def test_blocked_verdict_in_query_mode_triggers_playwright(self) -> None:
-        """Summarizer reporting VERDICT: blocked re-fetches via Playwright."""
+    async def test_empty_verdict_in_query_mode_renders_the_page(self) -> None:
+        """Summarizer reporting VERDICT: empty renders the page in the browser."""
         mock_client = AsyncMock(spec=WebFetchClient)
         mock_client.markdown = AsyncMock(side_effect=_read_whole_page)
         mock_client.fetch = AsyncMock(
-            return_value=FetchResult(
-                "html", "Just a moment... cloudflare challenge", "https://blocked.com"
-            )
+            return_value=FetchResult("html", "Loading", "https://app.example.com")
         )
         mock_pw = AsyncMock(spec=PlaywrightFetchClient)
         mock_pw.fetch = AsyncMock(
-            return_value=("<html><body><p>Real article</p></body></html>", "https://blocked.com")
+            return_value=(
+                "<html><body><p>Real article</p></body></html>",
+                "https://app.example.com",
+            )
         )
 
         ctx = MagicMock()
-        # First summarize call: blocked. Second call (after Playwright): relevant.
+        # First summarize call: empty. Second call (after Playwright): relevant.
         summarize_mock = AsyncMock(
             side_effect=[
-                ("blocked", "Just a moment... cloudflare challenge"),
+                ("empty", "Loading"),
                 ("relevant", "Article gist: revenue up 5%."),
             ]
         )
@@ -2871,11 +2764,11 @@ class TestFetchWebpage:
             ),
             patch("printer.mcp.tools.research.web_fetch._summarize_content", summarize_mock),
         ):
-            result = await fetch_webpage("https://blocked.com", ctx, query="what is the story")
+            result = await fetch_webpage("https://app.example.com", ctx, query="what is the story")
 
         assert result.summarized is True
         assert result.content == "Article gist: revenue up 5%."
-        mock_pw.fetch.assert_awaited_once_with("https://blocked.com")
+        mock_pw.fetch.assert_awaited_once_with("https://app.example.com")
         assert summarize_mock.await_count == 2
 
     async def test_empty_verdict_on_large_page_is_overridden(self) -> None:
@@ -2937,7 +2830,7 @@ class TestFetchWebpage:
             result = await fetch_webpage("https://thestreet.com/x", ctx, query="the story")
 
         assert isinstance(result, str)
-        assert "appears to be empty after Playwright fallback" in result
+        assert "appears to be empty after a browser render" in result
         mock_pw.fetch.assert_awaited_once()
 
     async def test_relevant_verdict_skips_playwright(self) -> None:
@@ -2967,23 +2860,17 @@ class TestFetchWebpage:
         assert result.content == "Summary here."
         mock_pw.fetch.assert_not_awaited()
 
-    async def test_blocked_verdict_no_query_mode_triggers_playwright(self) -> None:
-        """Probe reporting blocked in no-query mode triggers Playwright re-fetch."""
+    async def test_a_page_that_reads_as_blocked_is_not_tried_in_a_browser(self) -> None:
+        """A 200 that is really a refusal is left alone, with a note."""
         mock_client = AsyncMock(spec=WebFetchClient)
         mock_client.markdown = AsyncMock(side_effect=_read_whole_page)
         mock_client.fetch = AsyncMock(
             return_value=FetchResult("html", "Just a moment...", "https://blocked.com")
         )
         mock_pw = AsyncMock(spec=PlaywrightFetchClient)
-        mock_pw.fetch = AsyncMock(
-            return_value=(
-                "<html><body><p>Real article body</p></body></html>",
-                "https://blocked.com",
-            )
-        )
 
         ctx = MagicMock()
-        probe_mock = AsyncMock(side_effect=["blocked", "relevant"])
+        probe_mock = AsyncMock(return_value="blocked")
 
         with (
             patch("printer.mcp.tools.research.web_fetch._get_web_fetch", return_value=mock_client),
@@ -2994,37 +2881,8 @@ class TestFetchWebpage:
         ):
             result = await fetch_webpage("https://blocked.com", ctx)
 
-        assert "Real article body" in _webpage_body(result)
-        mock_pw.fetch.assert_awaited_once_with("https://blocked.com")
-        assert probe_mock.await_count == 2
-
-    async def test_still_blocked_after_playwright_marks_with_note(self) -> None:
-        """If Playwright re-fetch is still blocked, return content with a [NOTE: ...] marker."""
-        mock_client = AsyncMock(spec=WebFetchClient)
-        mock_client.markdown = AsyncMock(side_effect=_read_whole_page)
-        mock_client.fetch = AsyncMock(
-            return_value=FetchResult("html", "Just a moment...", "https://blocked.com")
-        )
-        mock_pw = AsyncMock(spec=PlaywrightFetchClient)
-        mock_pw.fetch = AsyncMock(
-            return_value=("<html><body>still blocked</body></html>", "https://blocked.com")
-        )
-
-        ctx = MagicMock()
-        probe_mock = AsyncMock(side_effect=["blocked", "blocked"])
-
-        with (
-            patch("printer.mcp.tools.research.web_fetch._get_web_fetch", return_value=mock_client),
-            patch(
-                "printer.mcp.tools.research.web_fetch._get_playwright_fetch", return_value=mock_pw
-            ),
-            patch("printer.mcp.tools.research.web_fetch._probe_content_quality", probe_mock),
-        ):
-            result = await fetch_webpage("https://blocked.com", ctx)
-
-        assert "[NOTE: page appears to be blocked after Playwright fallback]" in _webpage_body(
-            result
-        )
+        assert "[NOTE: page appears to be blocked" in _webpage_body(result)
+        mock_pw.fetch.assert_not_awaited()
 
     async def test_blocked_verdict_without_playwright_marks_with_note(self) -> None:
         """When Playwright is unavailable, blocked content is returned with a warning note."""
@@ -3045,50 +2903,12 @@ class TestFetchWebpage:
             result = await fetch_webpage("https://blocked.com", ctx)
 
         assert "[NOTE: page appears to be blocked" in _webpage_body(result)
-        assert "no Playwright fallback available or it failed" in _webpage_body(result)
+        assert "try a different source" in _webpage_body(result)
         # Raw page, not an AI summary → str envelope, not a WebpageContent.
         assert isinstance(result, str)
 
-    async def test_query_mode_still_blocked_returns_raw_with_note_not_summarized(self) -> None:
-        """Query mode, blocked + Playwright still blocked: returns raw+note, summarized=False."""
-        mock_client = AsyncMock(spec=WebFetchClient)
-        mock_client.markdown = AsyncMock(side_effect=_read_whole_page)
-        mock_client.fetch = AsyncMock(
-            return_value=FetchResult("html", "Just a moment...", "https://blocked.com")
-        )
-        mock_pw = AsyncMock(spec=PlaywrightFetchClient)
-        mock_pw.fetch = AsyncMock(
-            return_value=("<html><body>still blocked body</body></html>", "https://blocked.com")
-        )
-
-        ctx = MagicMock()
-        # Both summarize calls report blocked; _summarize_content returns raw
-        # content with the bad verdict on both attempts.
-        summarize_mock = AsyncMock(
-            side_effect=[
-                ("blocked", "Just a moment..."),
-                ("blocked", "still blocked body"),
-            ]
-        )
-
-        with (
-            patch("printer.mcp.tools.research.web_fetch._get_web_fetch", return_value=mock_client),
-            patch(
-                "printer.mcp.tools.research.web_fetch._get_playwright_fetch", return_value=mock_pw
-            ),
-            patch("printer.mcp.tools.research.web_fetch._summarize_content", summarize_mock),
-        ):
-            result = await fetch_webpage("https://blocked.com", ctx, query="what is the story")
-
-        assert "[NOTE: page appears to be blocked after Playwright fallback]" in _webpage_body(
-            result
-        )
-        # Even though query was provided, the result isn't an AI summary — it's
-        # the raw page + note, returned as a str envelope (not a WebpageContent).
-        assert isinstance(result, str)
-
     async def test_empty_verdict_no_query_mode_triggers_playwright(self) -> None:
-        """Probe reporting empty triggers Playwright re-fetch (same path as blocked)."""
+        """Probe reporting empty triggers Playwright re-fetch."""
         mock_client = AsyncMock(spec=WebFetchClient)
         mock_client.markdown = AsyncMock(side_effect=_read_whole_page)
         mock_client.fetch = AsyncMock(
@@ -3133,7 +2953,7 @@ class TestFetchWebpage:
             result = await fetch_webpage("https://blocked.com", ctx, query="anything")
 
         assert "[NOTE: page appears to be blocked" in _webpage_body(result)
-        assert "no Playwright fallback available or it failed" in _webpage_body(result)
+        assert "try a different source" in _webpage_body(result)
         assert isinstance(result, str)
 
     async def test_probe_skipped_and_no_playwright_for_non_html(self) -> None:
@@ -3194,48 +3014,18 @@ class TestFetchWebpage:
         probe_mock.assert_not_awaited()
         summarize_mock.assert_awaited_once()
 
-    async def test_403_playwright_then_bad_verdict_no_double_fetch(self) -> None:
-        """403 → Playwright → still-blocked verdict: must not invoke Playwright twice."""
+    async def test_a_failed_render_returns_the_raw_page_with_a_note(self) -> None:
+        """If the render of an empty page fails, still return raw+note."""
         mock_client = AsyncMock(spec=WebFetchClient)
         mock_client.markdown = AsyncMock(side_effect=_read_whole_page)
         mock_client.fetch = AsyncMock(
-            side_effect=_Fetch403Error("Failed to fetch webpage: HTTP 403 (Forbidden)")
-        )
-        mock_pw = AsyncMock(spec=PlaywrightFetchClient)
-        mock_pw.fetch = AsyncMock(
-            return_value=("<html><body>still blocked</body></html>", "https://blocked.com")
-        )
-
-        ctx = MagicMock()
-        probe_mock = AsyncMock(return_value="blocked")
-
-        with (
-            patch("printer.mcp.tools.research.web_fetch._get_web_fetch", return_value=mock_client),
-            patch(
-                "printer.mcp.tools.research.web_fetch._get_playwright_fetch", return_value=mock_pw
-            ),
-            patch("printer.mcp.tools.research.web_fetch._probe_content_quality", probe_mock),
-        ):
-            result = await fetch_webpage("https://blocked.com", ctx)
-
-        # Playwright was already used for 403 fallback — silent-block branch must not retry.
-        mock_pw.fetch.assert_awaited_once_with("https://blocked.com")
-        assert "[NOTE: page appears to be blocked after Playwright fallback]" in _webpage_body(
-            result
-        )
-
-    async def test_silent_block_playwright_fetch_fails_returns_raw_with_note(self) -> None:
-        """If Playwright fetch raises during silent-block retry, still return raw+note."""
-        mock_client = AsyncMock(spec=WebFetchClient)
-        mock_client.markdown = AsyncMock(side_effect=_read_whole_page)
-        mock_client.fetch = AsyncMock(
-            return_value=FetchResult("html", "Access denied page body", "https://blocked.com")
+            return_value=FetchResult("html", "App shell", "https://app.example.com")
         )
         mock_pw = AsyncMock(spec=PlaywrightFetchClient)
         mock_pw.fetch = AsyncMock(side_effect=RuntimeError("browser crashed"))
 
         ctx = MagicMock()
-        probe_mock = AsyncMock(return_value="blocked")
+        probe_mock = AsyncMock(return_value="empty")
 
         with (
             patch("printer.mcp.tools.research.web_fetch._get_web_fetch", return_value=mock_client),
@@ -3244,12 +3034,12 @@ class TestFetchWebpage:
             ),
             patch("printer.mcp.tools.research.web_fetch._probe_content_quality", probe_mock),
         ):
-            result = await fetch_webpage("https://blocked.com", ctx)
+            result = await fetch_webpage("https://app.example.com", ctx)
 
-        assert "[NOTE: page appears to be blocked" in _webpage_body(result)
-        # Playwright was attempted but failed — the note reflects the unavailable/failed branch.
-        assert "no Playwright fallback available or it failed" in _webpage_body(result)
-        assert "Access denied page body" in _webpage_body(result)
+        assert "[NOTE: page appears to be empty" in _webpage_body(result)
+        mock_pw.fetch.assert_awaited_once()
+        assert "try a different source" in _webpage_body(result)
+        assert "App shell" in _webpage_body(result)
         assert isinstance(result, str)
 
 
@@ -3993,24 +3783,24 @@ class TestRevalidation:
 
     async def test_playwright_content_not_cached(self) -> None:
         run_ctx, mock_client, ctx = _wired(
-            _Fetch403Error("Failed to fetch webpage: HTTP 403 (Forbidden)")
+            FetchResult("html", "Loading", "https://app.example.com", etag='"v1"')
         )
         mock_pw = AsyncMock(spec=PlaywrightFetchClient)
         mock_pw.fetch = AsyncMock(
-            return_value=("<html><body>Rendered</body></html>", "https://blocked.com")
+            return_value=("<html><body>Rendered</body></html>", "https://app.example.com")
         )
 
         with (
             _cache_env(run_ctx, mock_client, pw_client=mock_pw),
             patch(
                 "printer.mcp.tools.research.web_fetch._probe_content_quality",
-                AsyncMock(return_value="relevant"),
+                AsyncMock(side_effect=["empty", "relevant"]),
             ),
         ):
-            result = await fetch_webpage("https://blocked.com", ctx)
+            result = await fetch_webpage("https://app.example.com", ctx)
 
         assert "Rendered" in _webpage_body(result)
-        assert run_ctx.fetch_cache.page("https://blocked.com") is None
+        assert run_ctx.fetch_cache.page("https://app.example.com") is None
 
     async def test_revalidated_bad_verdict_returns_full_text_without_note(self) -> None:
         """A 304 proved the content unchanged since it cached as relevant — a
@@ -4086,7 +3876,7 @@ class TestSummaryMemo:
         """A Playwright render mid-run must not poison the cached entry's memo."""
         run_ctx, mock_client, ctx = _wired(
             FetchResult("html", "direct content", "https://example.com", etag='"v1"'),
-            _Fetch403Error("Failed to fetch webpage: HTTP 403 (Forbidden)"),
+            FetchResult("html", "Loading", "https://example.com"),
             None,  # 304 — memo must serve the direct-content summary
         )
         mock_pw = AsyncMock(spec=PlaywrightFetchClient)
@@ -4096,6 +3886,7 @@ class TestSummaryMemo:
         summarize = AsyncMock(
             side_effect=[
                 ("relevant", "good summary"),
+                ("empty", "Loading"),
                 ("relevant", "summary of rendered content"),
             ]
         )
@@ -4110,7 +3901,7 @@ class TestSummaryMemo:
 
         assert isinstance(third, WebpageContent)
         assert third.content == "good summary"
-        assert summarize.await_count == 2
+        assert summarize.await_count == 3
 
     async def test_changed_content_reruns_summarize(self) -> None:
         """A conditional 200 with new content drops the old memo end-to-end."""

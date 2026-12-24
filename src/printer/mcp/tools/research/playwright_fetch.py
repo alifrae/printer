@@ -14,6 +14,7 @@ import structlog
 from printer.config import sanitized_env
 from printer.mcp.tools.research.url_guard import validate_fetch_url
 from printer.support import paths
+from printer.support.http import USER_AGENT
 from printer.support.task_registry import log_dead_task
 from printer.support.utils import error_text
 
@@ -91,7 +92,7 @@ class PlaywrightFetchClient:
         # BaseException: a fetch deadline firing mid-launch must clean up too.
         try:
             browser = await _launch_browser(pw)
-            context = await browser.new_context()
+            context = await browser.new_context(user_agent=USER_AGENT)
         except BaseException:
             if browser is not None:
                 await _close_quietly(browser.close, "playwright_browser_close_failed")

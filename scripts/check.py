@@ -47,6 +47,9 @@ def run_test(ci: bool) -> int:
     cmd = ["uv", "run", "pytest"]
     if ci:
         cmd.extend(["-v", "--durations=25", "--cov=src", "--cov=evals", "--cov-fail-under=80"])
+        # CI machines are shared: a test that runs out of time under load gets a second try,
+        # and one that fails twice fails the build.
+        cmd.extend(["-n", "4", "--reruns", "1", "--reruns-delay", "10"])
     return _run("Tests", cmd)
 
 

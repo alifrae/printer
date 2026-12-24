@@ -4,15 +4,15 @@ One fetch, in order:
   1. fetch_webpage          skip a URL that has failed too often this run
   2. FetchCache             one flight per URL; a cached page is revalidated
      .single_flight         (conditional GET, 304 reuses it)
-  3. _acquire_fresh         WebFetchClient.fetch (url_guard, the request), then
-                            a Playwright render on a 403
+  3. _acquire_fresh         WebFetchClient.fetch (url_guard, the request); a
+                            refusal (403, 429) is final
   4. WebFetchClient         by content kind: an image comes back as an image;
      ._process              html, text, pdf and office become text (all but
                             text in the document worker, see documents.py)
   5. _classify_content      with a query, a summary (SUMMARIZE completion);
                             without one, a quality probe (WEB_PROBE) of HTML
-                            only. _fetch_webpage_impl re-renders an HTML page
-                            found blocked or empty once, in Playwright
+                            only. _fetch_webpage_impl renders an HTML page found
+                            empty once, in Playwright; a blocked one is left
   6. window / envelope      the first ~100k chars, cached when relevant and
                             validator-bearing, returned in a <webpage> tag or,
                             for a query, as WebpageContent
@@ -99,7 +99,8 @@ SUMMARIZE_TIMEOUT_S = 90
 class Verdict(StrEnum):
     """Content-quality verdict from the summarizer / probe.
 
-    ``BLOCKED`` and ``EMPTY`` trigger a Playwright re-fetch.
+    ``EMPTY`` triggers a Playwright render. ``BLOCKED`` doesn't: a browser would only
+    be a way around the site's refusal.
     """
 
     RELEVANT = "relevant"
@@ -243,16 +244,11 @@ class AcquiredPage(NamedTuple):
 
 
 class _FetchBlockedError(ToolError):
-    """A page the site refused: a 429 naming no wait, or a 403 (the subclass, which
-    also earns a browser render)."""
+    """A page the site refused: a 403, or a 429 naming no wait."""
 
-    status = 429
-
-
-class _Fetch403Error(_FetchBlockedError):
-    """403 — also worth a browser render, since some pages need a browser to render."""
-
-    status = 403
+    def __init__(self, message: str, *, status: int) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 _CURL_MESSAGE_RE = re.compile(
@@ -312,12 +308,14 @@ def _raise_fetch_http_error(e: ce.RequestException, status: int, *, url: str) ->
         raise _FetchBlockedError(
             "Failed to fetch webpage: HTTP 429 — the page wasn't served on this attempt. "
             "Try a different source."
-            f"{_block_body_envelope(url, status, body, final_url=final_url)}"
+            f"{_block_body_envelope(url, status, body, final_url=final_url)}",
+            status=status,
         ) from e
     if status == 403:
-        raise _Fetch403Error(
+        raise _FetchBlockedError(
             f"Failed to fetch webpage: HTTP 403 (Forbidden)"
-            f"{_block_body_envelope(url, status, body, final_url=final_url)}"
+            f"{_block_body_envelope(url, status, body, final_url=final_url)}",
+            status=status,
         ) from e
     try:
         phrase = HTTPStatus(status).phrase
@@ -329,8 +327,8 @@ def _raise_fetch_http_error(e: ce.RequestException, status: int, *, url: str) ->
 class WebFetchClient:
     """Fetches web pages and converts HTML to markdown.
 
-    Playwright renders a page that needs a browser: after a 403, or a silent block,
-    a 200 whose body is a placeholder or an empty app shell.
+    Playwright renders a page that needs a browser: a 200 whose body is an empty app
+    shell. A page the site refuses is never asked for again with one.
     """
 
     def __init__(self, *, documents: DocumentConverter, http: AsyncSession | None = None) -> None:
@@ -872,35 +870,18 @@ async def fetch_webpage(
 
 
 async def _acquire_fresh(
-    url: str,
-    client: WebFetchClient,
-    pw_client: PlaywrightFetchClient | None,
-    cached: CachedPage | None,
+    url: str, client: WebFetchClient, cached: CachedPage | None
 ) -> AcquiredPage:
-    """Fetch *url* — revalidating against *cached* when present — with a
-    browser-render fallback on a 403."""
-    try:
-        if cached is None:
-            return AcquiredPage(await client.fetch(url), PageSource.ORIGIN)
-        result = await client.fetch(
-            url, etag=cached.result.etag, last_modified=cached.result.last_modified
-        )
-        if result is None:
-            logger.info("web_fetch_revalidated", url=url)
-            return AcquiredPage(cached.result, PageSource.CACHE)
-        return AcquiredPage(result, PageSource.ORIGIN)
-    except _Fetch403Error as original_error:
-        if pw_client is None:
-            raise
-        logger.info("web_fetch_403_playwright_fallback", url=url)
-        try:
-            rendered = await _playwright_render(pw_client, client, url)
-        except NotReadError:
-            raise  # the page rendered; only its reader was busy
-        except Exception as pw_err:
-            logger.warning("playwright_fetch_failed", url=url, error=error_text(pw_err))
-            raise original_error from None
-        return AcquiredPage(rendered, PageSource.RENDER)
+    """Fetch *url*, revalidating against *cached* when present."""
+    if cached is None:
+        return AcquiredPage(await client.fetch(url), PageSource.ORIGIN)
+    result = await client.fetch(
+        url, etag=cached.result.etag, last_modified=cached.result.last_modified
+    )
+    if result is None:
+        logger.info("web_fetch_revalidated", url=url)
+        return AcquiredPage(cached.result, PageSource.CACHE)
+    return AcquiredPage(result, PageSource.ORIGIN)
 
 
 async def _fetch_webpage_impl(
@@ -913,7 +894,7 @@ async def _fetch_webpage_impl(
     cache = run_ctx.fetch_cache if run_ctx is not None else FetchCache()
     try:
         page = await cache.single_flight(
-            url, lambda: _acquire_fresh(url, client, pw_client, cached=cache.page(url))
+            url, lambda: _acquire_fresh(url, client, cached=cache.page(url))
         )
     except _ImageContentError as img:
         return _image_tool_result(img.media_type, img.data)
@@ -945,13 +926,13 @@ async def _fetch_webpage_impl(
                 assert_never(page.source)
 
     if (
-        verdict in _BAD_VERDICTS
+        verdict == Verdict.EMPTY
         and pw_client is not None
         and page.source is PageSource.ORIGIN
         and result.kind == "html"
     ):
         logger.info(
-            "web_fetch_silent_block_detected",
+            "web_fetch_empty_page_rendered",
             url=url,
             verdict=verdict,
             mode="query" if query else "no_query",
@@ -960,7 +941,7 @@ async def _fetch_webpage_impl(
             rendered = await _playwright_render(pw_client, client, url)
         except Exception as pw_err:
             logger.warning(
-                "playwright_fetch_failed", url=url, error=error_text(pw_err), stage="silent_block"
+                "playwright_fetch_failed", url=url, error=error_text(pw_err), stage="empty_page"
             )
         else:
             page = AcquiredPage(rendered, PageSource.RENDER)
@@ -983,9 +964,9 @@ async def _fetch_webpage_impl(
 
     if verdict in _BAD_VERDICTS:
         suffix = (
-            "after Playwright fallback"
+            "after a browser render"
             if page.source is PageSource.RENDER
-            else "(no Playwright fallback available or it failed)"
+            else "(try a different source)"
         )
         body = f"[NOTE: page appears to be {verdict} {suffix}]\n\n{body}"
         summary_body = None
