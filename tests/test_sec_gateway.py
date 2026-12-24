@@ -4,11 +4,13 @@ import gzip
 import importlib.util
 import io
 import os
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from email.message import Message
 from http.client import IncompleteRead
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -207,6 +209,35 @@ def test_the_days_count_starts_again_at_midnight(
     tomorrow = sec.time.time() + 86_400
     monkeypatch.setattr(sec.time, "time", lambda: tomorrow)
     assert made.status()["requests_today"] == 0
+
+
+def test_answers_over_http(gateway: Callable[..., Any]) -> None:
+    made = gateway(_Reply(b"<p>filing</p>", Content_Type="text/html"), _refused(404), _refused(403))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), sec.handler(made))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    here = f"http://127.0.0.1:{server.server_port}"
+
+    def ask(path: str, **headers: str) -> tuple[int, bytes, Message]:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(here + path, headers=headers)) as r:
+                return r.status, r.read(), r.headers
+        except urllib.error.HTTPError as error:
+            return error.code, error.read(), error.headers
+
+    try:
+        assert ask(FILING)[:2] == (200, b"<p>filing</p>")
+        packed = ask(FILING, **{"Accept-Encoding": "gzip"})
+        assert packed[2]["Content-Encoding"] == "gzip"
+        assert gzip.decompress(packed[1]) == b"<p>filing</p>"
+        assert ask("/data.sec.gov/submissions/none.json")[0] == 404
+        assert ask("/example.com/x")[0] == 400
+        status, why, headers = ask(LISTING)
+        assert status == 429 and b"the SEC answered 403" in why
+        assert 590 < int(headers["Retry-After"]) < 610
+        assert b"pausing until" in ask("/status")[1]
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_requests_keep_their_distance(

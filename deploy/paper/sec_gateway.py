@@ -288,7 +288,8 @@ def handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 packed, content_type, _ = gateway.get(self.path)
             except PausedError as pause:
                 text = f"No SEC requests now: {pause}. Don't look for a way around this."
-                self._send(503, text.encode(), "text/plain", {"Retry-After": str(pause.seconds)})
+                # 429 rather than 503: with a wait named, clients give up at once.
+                self._send(429, text.encode(), "text/plain", {"Retry-After": str(pause.seconds)})
             except RefusedError as no:
                 self._send(no.status, str(no).encode(), "text/plain")
             else:
