@@ -85,6 +85,8 @@ A sleeping session resumes as if nothing happened: its next cycle reads the same
 
 A failing session backs off and retries. It stops itself after a run of failures (10 in a row by default, though provider outages such as server errors only alert at that point and stop a session after 24 hours without a report) or after more than a week rate-limited, and then stays stopped until an operator resumes it.
 
+A strategy can name a `fallback` harness on another provider. A cycle its own provider refuses at a usage limit then runs again at once on the fallback, and so do the supporting roles until the next cycle, which tries the strategy's own provider first.
+
 ### Agent Memory Layers
 
 Each cycle the agent works with several layers of context, from most-immediate to deepest-history:

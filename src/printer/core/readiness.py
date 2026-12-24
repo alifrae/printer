@@ -103,7 +103,10 @@ def start_refusal(settings: Settings, strategy: Strategy) -> str | None:
         )
     if lacks_live_allocation(settings, strategy):
         return LIVE_ALLOCATION_WARNING
-    return _custom_openai_refusal(settings, strategy)
+    fallback = strategy.on_fallback()
+    return _custom_openai_refusal(settings, strategy) or (
+        _custom_openai_refusal(settings, fallback) if fallback else None
+    )
 
 
 def _custom_openai_refusal(settings: Settings, strategy: Strategy) -> str | None:
@@ -188,8 +191,9 @@ def sign_in_refusal(
 def unsigned_roles(
     settings: Settings, strategy: Strategy, signed_in: Collection[AgentHarnessType]
 ) -> dict[AgentHarnessType, list[str]]:
-    """The roles *strategy*'s sessions run (those this instance has switched on) whose
-    harness has no sign-in among *signed_in*, by that harness, as their config names."""
+    """The roles *strategy*'s sessions run (those this instance has switched on), and its
+    fallback, whose harness has no sign-in among *signed_in*, by that harness, as their
+    config names."""
     roles = list(_SESSION_ROLES)
     if settings.dreamer_enabled:
         roles += _DREAM_ROLES
@@ -202,6 +206,8 @@ def unsigned_roles(
         )
         if harness in SIGN_IN_LABELS and harness not in signed_in:
             unsigned.setdefault(harness, []).append(role.config_key)
+    if strategy.fallback and strategy.fallback.harness not in signed_in:
+        unsigned.setdefault(strategy.fallback.harness, []).append("fallback")
     return unsigned
 
 

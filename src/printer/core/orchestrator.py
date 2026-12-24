@@ -41,7 +41,7 @@ Stopping and restarts:
 import asyncio
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -122,6 +122,7 @@ _RATE_LIMIT_RETRY_CAP = 60 * 60  # 1 hour — ceiling once rate limits persist
 # Consecutive rate-limited cycles before a one-shot warning — an early heads-up,
 # long before the max_rate_limited_hours stop.
 _RATE_LIMIT_ALERT_STREAK = 6
+_FALLBACK_SLEEP = 1  # seconds — the fallback's provider isn't the one that hit its limit
 #: The longest a failing session's stored reason runs: one line beside its status.
 _FAILING_REASON_CHARS = 200
 
@@ -388,26 +389,9 @@ async def _strategy_loop(
     bind_contextvars(strategy=strategy.name, session_id=session_id)
     attempts = 0
     last_attempt_start: float | None = None
-    role_harnesses = RoleHarnesses.build(
-        strategy,
-        settings,
-        background_tasks=services.background_tasks,
-        credentials=services.credentials,
-        openai_auth=services.openai_auth,
-    )
-    # Build the main agent harness once and reuse it across cycles: the custom
-    # provider holds a pooled HTTP connection, which a rebuild per cycle would throw
-    # away (a fresh TLS handshake every cycle). Mirrors RoleHarnesses being built once.
-    agent_harness = _get_harness(
-        strategy,
-        settings,
-        background_tasks=services.background_tasks,
-        credentials=services.credentials,
-        openai_auth=services.openai_auth,
-    )
-    # The sign-in this cycle's harness runs on — None for harnesses that take none.
-    # Gates the rate-limit path on the harness capability, not a backend.
-    credentials = agent_harness.credentials
+    own = runner = _Runner.build(strategy, services)
+    fallback_strategy = strategy.on_fallback()
+    fallback = _Runner.build(fallback_strategy, services) if fallback_strategy else None
     streaks = _CycleOutcomeTracker(
         settings=settings,
         store=store,
@@ -428,7 +412,7 @@ async def _strategy_loop(
         services=services,
         session_id=session_id,
         strategy=strategy,
-        harnesses=role_harnesses,
+        harnesses=own.roles,
         stop_requested=stop_requested,
         wake=wake,
         log=log,
@@ -499,7 +483,7 @@ async def _strategy_loop(
             )
             try:
                 outcome = await run_cycle(
-                    strategy,
+                    runner.strategy,
                     settings,
                     store,
                     services.run_context_registry,
@@ -507,7 +491,7 @@ async def _strategy_loop(
                     session_id=session_id,
                     arrival=carryover.arrival(cycle_number),
                     session_brokers=session_brokers,
-                    harness=agent_harness,
+                    harness=runner.agent,
                     stop_requested=stop_requested,
                 )
             except Exception as e:
@@ -538,16 +522,26 @@ async def _strategy_loop(
                 result, alert_manager, strategy_name=strategy.name, session_id=session_id
             )
 
-            sleep_seconds = _next_sleep_seconds(
-                result,
-                fresh_report,
-                is_throttled=is_throttled,
-                streaks=streaks,
-                credentials=credentials,
-                strategy=strategy,
-                settings=settings,
-                log=log,
-            )
+            next_runner = own
+            sleep_seconds: float
+            if fallback and runner is own and is_throttled and fresh_report is None:
+                next_runner = fallback
+                log.warning("falling_back", harness=fallback.strategy.harness)
+                sleep_seconds = _FALLBACK_SLEEP
+            else:
+                sleep_seconds = _next_sleep_seconds(
+                    result,
+                    fresh_report,
+                    is_throttled=is_throttled,
+                    streaks=streaks,
+                    # The sign-in this cycle's harness runs on — None for harnesses that
+                    # take none. Gates the rate-limit path on the harness capability,
+                    # not a backend.
+                    credentials=runner.agent.credentials,
+                    strategy=strategy,
+                    settings=settings,
+                    log=log,
+                )
 
             # Persist next wake time on both session and cycle. A setup failure wrote
             # no row: it sleeps with no wake time, so a restart retries it at once.
@@ -573,13 +567,14 @@ async def _strategy_loop(
                 report=fresh_report,
                 sleep_seconds=sleep_seconds,
                 cycle_id=cycle_id or "",
-                deps=sleep_deps,
+                deps=replace(sleep_deps, strategy=runner.strategy, harnesses=runner.roles),
                 # A cap suppresses them too: the optimizer that extracts a
                 # watcher's Tier-1 triggers is itself an LLM call, so on a capped
                 # account the watcher polls blind all window and alerts about it.
                 skip_sleep_agents=fresh_report is None or is_throttled,
             )
             carryover.after_sleep(trigger, summary)
+            runner = next_runner
             # Reset role after watcher sleep — next cycle's early work
             # (reconciliation, "cycle_starting" log) should be attributed to AGENT.
             bind_contextvars(role=AgentRole.AGENT)
@@ -595,8 +590,7 @@ async def _strategy_loop(
             session_id,
             stop_reason,
             light_dream=sleep_deps.light_dream,
-            agent_harness=agent_harness,
-            role_harnesses=role_harnesses,
+            runners=[r for r in (own, fallback) if r is not None],
             log=log,
         )
 
@@ -622,6 +616,38 @@ def _get_harness(
         claude_api_key=settings.anthropic_api_key,
         openai_auth=openai_auth,
     )
+
+
+@dataclass(frozen=True)
+class _Runner:
+    """What a cycle and the sleep after it run on: the strategy (as written, or as its
+    fallback runs it) and the harnesses of its agent and roles. Built once per session
+    loop: the custom provider holds a pooled HTTP connection, which a rebuild per cycle
+    would throw away (a fresh TLS handshake every cycle)."""
+
+    strategy: Strategy
+    agent: AgentHarness
+    roles: RoleHarnesses
+
+    @classmethod
+    def build(cls, strategy: Strategy, services: SessionServices) -> _Runner:
+        return cls(
+            strategy,
+            _get_harness(
+                strategy,
+                services.settings,
+                background_tasks=services.background_tasks,
+                credentials=services.credentials,
+                openai_auth=services.openai_auth,
+            ),
+            RoleHarnesses.build(
+                strategy,
+                services.settings,
+                background_tasks=services.background_tasks,
+                credentials=services.credentials,
+                openai_auth=services.openai_auth,
+            ),
+        )
 
 
 async def _resume_interrupted_sleep(
@@ -892,8 +918,7 @@ async def _stop_session(
     stop_reason: StopReason,
     *,
     light_dream: LightDreamSlot,
-    agent_harness: AgentHarness,
-    role_harnesses: RoleHarnesses,
+    runners: Sequence[_Runner],
     log: structlog.stdlib.BoundLogger,
 ) -> None:
     """Mark the session STOPPED and release its harnesses.
@@ -910,11 +935,12 @@ async def _stop_session(
         log.info("session_stopped", session_id=session_id)
         # Release pooled HTTP clients (the custom provider's) — after the status
         # write so a close failure can't leave the session non-STOPPED.
-        try:
-            await agent_harness.aclose()
-        except Exception:
-            log.warning("agent_harness_close_failed", exc_info=True)
-        await role_harnesses.aclose()
+        for runner in runners:
+            try:
+                await runner.agent.aclose()
+            except Exception:
+                log.warning("agent_harness_close_failed", exc_info=True)
+            await runner.roles.aclose()
 
     try:
         await asyncio.shield(_cleanup_and_complete())

@@ -2723,6 +2723,64 @@ class TestRateLimits:
         )
         return cycles, [c.args[0] for c in alerts]
 
+    async def test_a_capped_cycle_runs_again_on_the_fallback(
+        self, tracking_store: TrackingStore
+    ) -> None:
+        """The fallback takes the refused cycle at once, with its own role harnesses for
+        the sleep; the next cycle tries the strategy's own provider first. A fallback at
+        its limit too waits like any capped cycle."""
+        ran: list[str] = []
+        capped = self._rate_limited()
+        report = AgentResult(
+            output="", structured_output=CycleReport(summary="s", wait_seconds=3600)
+        )
+
+        def harness(name: str, results: list[AgentResult]) -> MagicMock:
+            mock = harness_mock()
+            mock.credentials = None
+
+            async def run(*_: Any, **__: Any) -> AgentResult:
+                ran.append(name)
+                return results.pop(0)
+
+            mock.run.side_effect = run
+            return mock
+
+        own = harness("claude_agent_sdk", [capped, capped, capped])
+        other = harness("custom_openai", [report, capped])
+        strategy = make_strategy(
+            harness="claude_agent_sdk",
+            default_interval_seconds=7200,
+            fallback={"harness": "custom_openai", "model": "gpt-6.2-sol", "effort": "low"},
+        )
+        settings = make_settings()
+        with (
+            patch(
+                "printer.core.orchestrator._get_harness",
+                side_effect=lambda s, *_, **__: own if s.harness == "claude_agent_sdk" else other,
+            ),
+            patch(
+                "printer.core.orchestrator.sleep_between_cycles", return_value=(None, None)
+            ) as sleep,
+        ):
+            await run_strategy_loop(
+                strategy,
+                make_services(tracking_store, settings, mcp_http_url=_TEST_MCP_URL),
+                asyncio.Event(),
+                max_cycles=5,
+                session_brokers=mock_session_brokers(alpaca=mock_alpaca_client()),
+                session_id=await _new_session(tracking_store, strategy, settings),
+            )
+
+        assert ran == ["claude_agent_sdk", "custom_openai"] * 2 + ["claude_agent_sdk"]
+        sleeps = [call.kwargs for call in sleep.call_args_list]
+        assert [s["sleep_seconds"] <= 1 for s in sleeps] == [True, False, True, False]
+        assert [s["deps"].strategy.harness for s in sleeps] == ran[:4]
+        assert sleeps[1]["deps"].harnesses.watcher.harness_type == "custom_openai"
+        assert sleeps[0]["deps"].light_dream is sleeps[1]["deps"].light_dream
+        own.aclose.assert_awaited_once()
+        other.aclose.assert_awaited_once()
+
     async def test_a_refused_sign_in_stops_at_the_failure_limit(
         self, tracking_store: TrackingStore
     ) -> None:

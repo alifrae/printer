@@ -32,6 +32,7 @@ A strategy is a YAML file anywhere under `strategies/`, named after its `name`. 
 | `additional_disabled_subagents` | list of string | `[]` | Subagents to remove, as patterns; this wins over every other list. |
 | `only_these_subagents` | list of string | `[]` | When set, the agent gets only the subagents these patterns or `additional_enabled_subagents` match. |
 | `roles` | map of string to [role settings](#roles) | — | Harness, model or effort for the supporting roles, by role. |
+| `fallback` | [fallback](#fallback) | — | What runs a cycle again when the strategy's own provider refuses it at a usage limit, the supporting roles until the next cycle included. Every cycle tries the strategy's own provider first. Unset: the session waits for the limit to lift. |
 | `test` | `true` or `false` | `false` | A test strategy: hidden in the start dialog until Show test is on, and its agent runs read-only, with no tool that places orders or saves notes (with `UNRESTRICTED` on, it keeps code execution). |
 | `overrides` | map of `paper`, `live` to [overrides](#overrides) | — | Values that apply only when the instance runs in that trading mode. |
 
@@ -87,6 +88,17 @@ Each takes:
 | `harness` | `claude_agent_sdk`, `codex`, `noop`, `custom_openai`, `scripted` | — | Runtime for the role, any but `scripted`. Unset: `MODELS__<ROLE>__HARNESS`, else the strategy's own. |
 | `model` | string | — | Model id for the role. Unset: `MODELS__<ROLE>__MODEL`, else the harness's default for the role. |
 | `effort` | string | — | Thinking level for the role. Unset: `MODELS__<ROLE>__EFFORT`, else the harness's default for the role. |
+
+## `fallback`
+
+A second provider for a cycle the strategy's own one refuses at its usage limit. The mandate, tools and risk limits stay the same.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `harness` | `claude_agent_sdk`, `codex`, `noop`, `custom_openai`, `scripted` | required | Runtime for the cycle: one that runs a model, other than the strategy's own. |
+| `model` | string | — | Model id for the trading agent. Unset: as for the strategy's own `model`. |
+| `effort` | string | — | Thinking level for the trading agent. Unset: as for the strategy's own `effort`. |
+| `roles` | map of string to [role settings](#roles) | — | Harness, model or effort for the supporting roles, by role, in place of the strategy's own `roles`. |
 
 ## `overrides`
 

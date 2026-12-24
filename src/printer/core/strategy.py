@@ -66,6 +66,23 @@ class StrategyOverrides(BaseModel):
     """Merged over the strategy's own `risk` in this mode, field by field."""
 
 
+class FallbackConfig(BaseModel):
+    """What a strategy runs on while its own provider is at a usage limit."""
+
+    # Field docstrings are the strategy-file reference: docs/strategies.md is built from them.
+    model_config = ConfigDict(extra="forbid", use_attribute_docstrings=True)
+
+    harness: AgentHarnessType
+    """Runtime for the cycle: one that runs a model, other than the strategy's own."""
+    model: str = ""
+    """Model id for the trading agent. Unset: as for the strategy's own `model`."""
+    effort: str | None = None
+    """Thinking level for the trading agent. Unset: as for the strategy's own `effort`."""
+    roles: dict[str, RoleConfig] | None = None
+    """Harness, model or effort for the supporting roles, by role, in place of the
+    strategy's own `roles`."""
+
+
 class Strategy(BaseModel):
     """A trading strategy loaded from YAML."""
 
@@ -141,6 +158,10 @@ class Strategy(BaseModel):
     `additional_enabled_subagents` match."""
     roles: dict[str, RoleConfig] | None = None
     """Harness, model or effort for the supporting roles, by role."""
+    fallback: FallbackConfig | None = None
+    """What runs a cycle again when the strategy's own provider refuses it at a usage
+    limit, the supporting roles until the next cycle included. Every cycle tries the
+    strategy's own provider first. Unset: the session waits for the limit to lift."""
     test: bool = False
     """A test strategy: hidden in the start dialog until Show test is on, and its agent
     runs read-only, with no tool that places orders or saves notes (with `UNRESTRICTED`
@@ -190,6 +211,27 @@ class Strategy(BaseModel):
     def _effort_fits_harness(self) -> Strategy:
         if self.effort is not None:
             check_effort(self.harness, self.effort, where="strategy effort")
+        return self
+
+    def on_fallback(self) -> Strategy | None:
+        """This strategy as its `fallback` runs it; None when it has none."""
+        if self.fallback is None:
+            return None
+        own = {"fallback", *FallbackConfig.model_fields}
+        fields = {k: getattr(self, k) for k in self.model_fields_set - own}
+        return Strategy(**fields, **dict(self.fallback))
+
+    @model_validator(mode="after")
+    def _validate_fallback(self) -> Strategy:
+        if self.fallback is not None:
+            pair = {self.harness, self.fallback.harness}
+            if len(pair) == 1 or pair & {AgentHarnessType.SCRIPTED, AgentHarnessType.NOOP}:
+                msg = (
+                    f"fallback needs two different harnesses that run a model, not "
+                    f"'{self.harness}' falling back to '{self.fallback.harness}'"
+                )
+                raise ValueError(msg)
+            self.on_fallback()  # its model, effort and roles must fit its harness
         return self
 
     @model_validator(mode="after")

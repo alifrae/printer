@@ -302,6 +302,13 @@ class TestUnsignedRoles:
         unsigned = unsigned_roles(settings, strategy, {AgentHarnessType.CUSTOM_OPENAI})
         assert unsigned == {CLAUDE: ["watcher", "dreamer", "screen"]}
 
+    def test_a_fallback_without_a_sign_in(self):
+        strategy = make_strategy(
+            harness=CLAUDE, fallback={"harness": AgentHarnessType.CUSTOM_OPENAI}
+        )
+        unsigned = unsigned_roles(Settings(), strategy, {CLAUDE})
+        assert unsigned == {AgentHarnessType.CUSTOM_OPENAI: ["fallback"]}
+
     def test_switched_off_dreams_are_not_counted(self):
         settings = Settings(dreamer_enabled=False, light_dream_enabled=False)
         roles = unsigned_roles(settings, make_strategy(harness=CLAUDE), set())[CLAUDE]

@@ -2,6 +2,7 @@
 
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -779,6 +780,33 @@ class TestRoles:
         with pytest.raises(ValueError, match="roles cannot override"):
             self._base(roles={"ops": {"harness": "codex"}})
 
+    def test_the_fallback_replaces_only_what_the_strategy_runs_on(self) -> None:
+        s = self._base(
+            roles={"watcher": {"model": "haiku"}},
+            capital_allocation=Decimal(100),
+            fallback={"harness": "codex", "effort": "low"},
+        )
+        other = s.on_fallback()
+        assert other is not None
+        assert (other.harness, other.model, other.effort, other.roles) == ("codex", "", "low", None)
+        assert other.fallback is None
+        own = {"harness", "model", "effort", "roles", "fallback"}
+        assert other.model_dump(exclude=own) == s.model_dump(exclude=own)
+        assert self._base().on_fallback() is None
+
+    @pytest.mark.parametrize(
+        "fallback",
+        [
+            {"harness": "claude_agent_sdk"},
+            {"harness": "noop"},
+            {"harness": "codex", "effort": "none"},
+            {"harness": "codex", "roles": {"ops": {"model": "x"}}},
+        ],
+    )
+    def test_a_fallback_that_could_not_run_is_refused(self, fallback: dict[str, Any]) -> None:
+        with pytest.raises(ValueError, match=r"fallback|effort|roles"):
+            self._base(fallback=fallback)
+
     def test_advisor_and_optimizer_can_be_overridden(self) -> None:
         """Advisor and optimizer were previously locked at the system level;
         verify they are now per-strategy tunable."""
@@ -1192,7 +1220,6 @@ class TestScriptedStrategy:
         """A script with a synchronous cycle method must be rejected at YAML load."""
         import sys
         import types
-        from typing import Any
 
         mod = types.ModuleType("_test_sync_cycle_mod")
 
@@ -1216,7 +1243,6 @@ class TestScriptedStrategy:
         """A script module that raises during import is reported cleanly, not crashed-on."""
         import importlib
         import sys
-        from typing import Any
 
         original = importlib.import_module
 

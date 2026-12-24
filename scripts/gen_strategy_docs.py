@@ -22,7 +22,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from printer.config import RiskLimits, Settings
-from printer.core.strategy import Strategy, StrategyOverrides
+from printer.core.strategy import FallbackConfig, Strategy, StrategyOverrides
 from printer.support.model_config import STRATEGY_DISALLOWED, RoleConfig, RoleDefaults
 
 OUT_PATH = Path(__file__).resolve().parent.parent / "docs" / "strategies.md"
@@ -32,6 +32,7 @@ _NESTED: dict[Any, str] = {
     RiskLimits: "[risk limits](#risk)",
     RoleConfig: "[role settings](#roles)",
     StrategyOverrides: "[overrides](#overrides)",
+    FallbackConfig: "[fallback](#fallback)",
 }
 _ENV_VAR = re.compile(r"`([A-Z][A-Z0-9_]*)`")
 _SCALARS: dict[Any, str] = {
@@ -80,6 +81,13 @@ _ROLES = """\
 ## `roles`
 
 The supporting roles a strategy can configure, keyed by name:
+"""
+
+_FALLBACK = """\
+## `fallback`
+
+A second provider for a cycle the strategy's own one refuses at its usage limit. The \
+mandate, tools and risk limits stay the same.
 """
 
 _OVERRIDES = """\
@@ -174,6 +182,7 @@ def render() -> str:
         _EXTENDS,
         _RISK + "\n" + _table(RiskLimits),
         _ROLES + "\n" + _roles(),
+        _FALLBACK + "\n" + _table(FallbackConfig),
         _OVERRIDES + "\n" + _table(StrategyOverrides),
     ]
     return "\n".join(sections)
