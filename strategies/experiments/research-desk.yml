@@ -5,8 +5,17 @@ name: research-desk
 description: Research only; forms and tracks testable hypotheses, places no orders
 markets: [stocks]
 harness: claude_agent_sdk
-model: claude-sonnet-5-5
+# Runs only when asked, and its ideas decide what gets tested: worth the stronger model.
+model: claude-opus-5-5
 effort: medium
+fallback:
+  harness: custom_openai
+  model: gpt-6.2-sol
+  effort: medium
+  roles:
+    dreamer:
+      model: gpt-6.2-sol
+      effort: medium
 capital_allocation: 1
 risk:
   max_order_value: 0
@@ -18,7 +27,7 @@ default_interval_seconds: 14400
 max_mcp_calls_per_cycle: 60
 roles:
   dreamer:
-    model: claude-sonnet-5-5
+    model: claude-opus-5-5
     effort: medium
 strategy: |
   You are a research desk. You form hypotheses about US stocks and ETFs that someone

@@ -5,6 +5,15 @@ name: paper-etf
 extends: example-etf-portfolio
 description: Forward paper test; long-only broad ETFs within EUR 2,000
 model: claude-sonnet-5-5
+# Used when the Claude plan is at its limit.
+fallback:
+  harness: custom_openai
+  model: gpt-6.2-sol
+  effort: medium
+  roles:
+    dreamer:
+      model: gpt-6.2-sol
+      effort: medium
 # All-world index, close to what a euro investor would hold instead. URTH (MSCI World)
 # is quoted too wide on Alpaca's feed for the mid price Printer records.
 benchmark: ACWI
@@ -21,6 +30,7 @@ overrides:
 additional_disabled_subagents: [".*"]
 max_mcp_calls_per_cycle: 60
 roles:
+  # The weekly review: rare, and what later cycles learn from.
   dreamer:
-    model: claude-sonnet-5-5
+    model: claude-opus-5-5
     effort: medium

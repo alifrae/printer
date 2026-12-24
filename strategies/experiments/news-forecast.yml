@@ -8,6 +8,8 @@ additional_disabled_subagents: [".*"]
 default_interval_seconds: 86400
 max_mcp_calls_per_cycle: 120
 effort: high
+# One model for the whole test: on another one, a forecast would answer another question.
+fallback: null
 strategy: |
   You answer one question: can reading the news tell which US stocks will beat SPY over
   the next five trading days? You never trade. Each prediction is scored later against

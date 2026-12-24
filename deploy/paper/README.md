@@ -13,8 +13,12 @@ Paper trading only, subscription sign-ins only, long only, at most EUR 2,000 (fi
 - **Operator commands:** `install -m 0755 deploy/paper/printerctl ~/.local/bin/`.
 
 `research-desk` writes ideas as notes and can't trade. An idea is backtested outside
-Printer, and a person approves it before it gets a paper strategy. The `-chatgpt` variants
-run the same mandates on the ChatGPT plan; nothing switches provider on its own.
+Printer, and a person approves it before it gets a paper strategy. 
+**Models:** Haiku watches prices, Sonnet runs the daily portfolio check, and Opus does the
+rare work that needs judgement (the news forecast, new ideas, the weekly review). When the
+Claude plan is at its limit, `paper-etf` and `research-desk` run that cycle on the ChatGPT
+plan and try Claude again at the next one. `news-forecast` waits instead, so that one model
+makes every forecast. The `-chatgpt` variants run a mandate on the ChatGPT plan throughout.
 
 `news-forecast` writes ten predictions a trading day from the news and can't trade.
 `deploy/paper/score-forecasts.py` scores them; its docstring holds the rules, fixed before

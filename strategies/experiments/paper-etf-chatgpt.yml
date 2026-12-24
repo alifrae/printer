@@ -3,6 +3,7 @@ name: paper-etf-chatgpt
 extends: paper-etf
 harness: custom_openai
 model: gpt-6.2-sol
+fallback: null
 roles:
   dreamer:
     model: gpt-6.2-sol

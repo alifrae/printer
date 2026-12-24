@@ -3,6 +3,7 @@ name: research-desk-chatgpt
 extends: research-desk
 harness: custom_openai
 model: gpt-6.2-sol
+fallback: null
 roles:
   dreamer:
     model: gpt-6.2-sol
