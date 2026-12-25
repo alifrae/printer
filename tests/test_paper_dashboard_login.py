@@ -24,7 +24,7 @@ class _Dashboard(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", "printer_session=signed:cookie; HttpOnly; Path=/")
         self.end_headers()
 
-    def log_message(self, format: str, *args: object) -> None:
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         pass
 
 
@@ -65,9 +65,7 @@ class TestPaperDashboardLogin(unittest.TestCase):
                 thread = threading.Thread(target=server.serve_forever)
                 thread.start()
                 try:
-                    self.assertEqual(
-                        helper.mint_session(env, server.server_port), "signed:cookie"
-                    )
+                    self.assertEqual(helper.mint_session(env, server.server_port), "signed:cookie")
                     env.write_text("PRINTER_API_TOKEN=wrong\n")
                     with self.assertRaisesRegex(RuntimeError, "401"):
                         helper.mint_session(env, server.server_port)
